@@ -146,18 +146,12 @@ jobs:
             exit 1
           fi
           python3 -I -B - <<'PY_SIGN_VALIDATE'
-          import hashlib
-          import os
-          import re
-          import stat
-          import struct
-          import zlib
+          import hashlib, os, re, stat, struct, zlib
           from pathlib import Path
 
           out_dir = Path("out")
           if not stat.S_ISDIR(out_dir.lstat().st_mode):
               raise SystemExit("out is not a regular directory")
-
           actual_files: set[str] = set()
           actual_dirs: set[str] = set()
           for dirpath, dirnames, filenames in os.walk(out_dir, followlinks=False):
@@ -173,8 +167,7 @@ jobs:
                       raise SystemExit(f"non-regular or symlink under out/: {p}")
                   actual_files.add(p.relative_to(out_dir).as_posix())
 
-          idx_path = out_dir / "thumbs.index.tsv"
-          raw_idx = idx_path.read_bytes()
+          raw_idx = (out_dir / "thumbs.index.tsv").read_bytes()
           if len(raw_idx) < 1 or len(raw_idx) > 65_536:
               raise SystemExit(f"thumbs.index.tsv size {len(raw_idx)} out of bounds")
           try:
@@ -183,19 +176,16 @@ jobs:
               raise SystemExit(f"thumbs.index.tsv invalid UTF-8: {err}") from None
           if "\r" in text or "\x00" in text or not text.endswith("\n"):
               raise SystemExit("thumbs.index.tsv must be LF-only without NUL")
-
           lines = text.split("\n")[:-1]
-          header = "platform\tcodec\twidth\theight\tentries\tblobs\tbytes\tsha256\tupdated_at\tpath"
-          if not lines or lines[0] != header:
+          if not lines or lines[0] != "platform\tcodec\twidth\theight\tentries\tblobs\tbytes\tsha256\tupdated_at\tpath":
               raise SystemExit(f"thumbs.index.tsv header mismatch: {lines[:1]!r}")
 
-          slug_re = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
-          uint_re = re.compile(r"^(?:0|[1-9][0-9]*)$")
-          hex64_re = re.compile(r"^[0-9a-f]{64}$")
+          slug_re, uint_re, hex64_re = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$"), re.compile(r"^(?:0|[1-9][0-9]*)$"), re.compile(r"^[0-9a-f]{64}$")
           codecs = {"png": 0, "pal8_rgb565_zlib": 1, "pal8a1_rgb565_zlib": 2}
-          u64_max = 0xFFFF_FFFF_FFFF_FFFF
-          max_file = 32 * 1024 * 1024
-          png_sig = b"\x89PNG\r\n\x1a\n"
+          u64_max, max_file, png_sig = 0xFFFF_FFFF_FFFF_FFFF, 32 * 1024 * 1024, b"\x89PNG\r\n\x1a\n"
+          png_depths = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+          png_ch = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+          adam7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
 
           def parse_u(val: str, lo: int, hi: int, label: str) -> int:
               if not uint_re.match(val):
@@ -213,14 +203,67 @@ jobs:
                   raise SystemExit(f"{ctx}: invalid zlib header")
               dec = zlib.decompressobj(wbits=zlib.MAX_WBITS)
               try:
-                  raw = dec.decompress(blob, max_raw + 1) + dec.flush()
+                  raw = dec.decompress(blob, max_raw + 1)
+                  if len(raw) > max_raw or dec.unconsumed_tail:
+                      raise SystemExit(f"{ctx}: zlib output exceeds {max_raw}")
+                  if not dec.eof:
+                      raw += dec.flush()
               except zlib.error as err:
                   raise SystemExit(f"{ctx}: corrupt zlib: {err}") from None
-              if len(raw) > max_raw or dec.unconsumed_tail or not dec.eof or dec.unused_data:
+              if len(raw) > max_raw or not dec.eof or dec.unused_data:
                   raise SystemExit(f"{ctx}: bad zlib framing or size")
               if blob[-4:] != struct.pack(">I", zlib.adler32(raw) & 0xFFFF_FFFF):
                   raise SystemExit(f"{ctx}: Adler-32 mismatch")
               return raw
+
+          def verify_png(blob: bytes, exp_w: int, exp_h: int, ctx: str) -> None:
+              if not blob.startswith(png_sig):
+                  raise SystemExit(f"{ctx}: invalid PNG signature")
+              pos, total, saw_ihdr, saw_iend, plte_len = 8, len(blob), False, False, -1
+              ctype = depth = interlace = 0
+              idat: list[bytes] = []
+              while pos < total:
+                  if pos + 12 > total:
+                      raise SystemExit(f"{ctx}: truncated PNG chunk")
+                  clen, kind = struct.unpack_from(">I", blob, pos)[0], blob[pos + 4 : pos + 8]
+                  end = pos + 8 + clen
+                  if end + 4 > total:
+                      raise SystemExit(f"{ctx}: truncated PNG chunk {kind!r}")
+                  payload = blob[pos + 8 : end]
+                  if struct.unpack_from(">I", blob, end)[0] != (zlib.crc32(kind + payload) & 0xFFFF_FFFF):
+                      raise SystemExit(f"{ctx}: PNG chunk {kind!r} CRC mismatch")
+                  if not saw_ihdr:
+                      if kind != b"IHDR" or clen != 13:
+                          raise SystemExit(f"{ctx}: PNG must start with 13-byte IHDR")
+                      pw, ph, depth, ctype, comp, filt, interlace = struct.unpack(">IIBBBBB", payload)
+                      if (pw, ph) != (exp_w, exp_h) or comp != 0 or filt != 0 or interlace not in (0, 1):
+                          raise SystemExit(f"{ctx}: invalid PNG IHDR")
+                      if ctype not in png_depths or depth not in png_depths[ctype]:
+                          raise SystemExit(f"{ctx}: unsupported PNG ctype/depth {ctype}/{depth}")
+                      saw_ihdr = True
+                  elif kind == b"IHDR":
+                      raise SystemExit(f"{ctx}: duplicate PNG IHDR")
+                  elif kind == b"PLTE":
+                      plte_len = clen
+                  elif kind == b"IDAT":
+                      idat.append(payload)
+                  elif kind == b"IEND":
+                      if clen != 0 or end + 4 != total:
+                          raise SystemExit(f"{ctx}: invalid PNG IEND or trailing bytes")
+                      saw_iend = True
+                      break
+                  pos = end + 4
+              if not (saw_ihdr and idat and saw_iend):
+                  raise SystemExit(f"{ctx}: incomplete PNG stream")
+              if ctype == 3 and (plte_len <= 0 or plte_len > 768 or plte_len % 3 != 0):
+                  raise SystemExit(f"{ctx}: invalid PNG PLTE")
+              bpp = png_ch[ctype] * depth
+              exp_raw = exp_h * (1 + (exp_w * bpp + 7) // 8) if interlace == 0 else sum(
+                  ((exp_h - y0 + dy - 1) // dy) * (1 + (((exp_w - x0 + dx - 1) // dx) * bpp + 7) // 8)
+                  for x0, y0, dx, dy in adam7 if exp_w > x0 and exp_h > y0
+              )
+              if len(verify_zlib(b"".join(idat), exp_raw, f"{ctx} IDAT")) != exp_raw:
+                  raise SystemExit(f"{ctx}: PNG IDAT scanline length mismatch")
 
           def verify_kgi1(path: Path, exp_codec: int, exp_w: int, exp_h: int, exp_ent: int, exp_blobs: int, exp_bytes: int, exp_sha: str) -> None:
               data = path.read_bytes()
@@ -229,14 +272,10 @@ jobs:
               if hashlib.sha256(data).hexdigest() != exp_sha:
                   raise SystemExit(f"{path}: sha256 mismatch")
               magic, ver, w, h, codec, ent, blobs, data_off, crc = struct.unpack_from("<4sBBBBIIII", data, 0)
-              if magic != b"KGI1" or ver != 1:
-                  raise SystemExit(f"{path}: bad magic/version")
-              if (w, h, codec, ent, blobs) != (exp_w, exp_h, exp_codec, exp_ent, exp_blobs):
-                  raise SystemExit(f"{path}: header metadata disagrees with thumbs.index.tsv")
-              if data_off != 24 + ent * 16 or data_off > len(data):
-                  raise SystemExit(f"{path}: invalid data_off {data_off}")
-              if crc != (zlib.crc32(data[0:20]) & 0xFFFF_FFFF):
-                  raise SystemExit(f"{path}: header CRC32 mismatch")
+              if magic != b"KGI1" or ver != 1 or (w, h, codec, ent, blobs) != (exp_w, exp_h, exp_codec, exp_ent, exp_blobs):
+                  raise SystemExit(f"{path}: header mismatch")
+              if data_off != 24 + ent * 16 or data_off > len(data) or crc != (zlib.crc32(data[0:20]) & 0xFFFF_FFFF):
+                  raise SystemExit(f"{path}: invalid data_off or header CRC32")
               prev_kh = -1
               spans: set[tuple[int, int]] = set()
               for i in range(ent):
@@ -256,13 +295,11 @@ jobs:
                       raise SystemExit(f"{path}: non-contiguous blob at {off} != {cursor}")
                   blob = data[off : off + blen]
                   if codec == 0:
-                      if not blob.startswith(png_sig) or len(blob) < 33:
-                          raise SystemExit(f"{path}: invalid PNG blob")
-                      pw, ph = struct.unpack_from(">II", blob, 16)
-                      if (pw, ph) != (w, h):
-                          raise SystemExit(f"{path}: PNG dims {pw}x{ph} != {w}x{h}")
+                      verify_png(blob, w, h, f"{path}@{off}")
                   else:
                       raw = verify_zlib(blob, max_raw, f"{path}@{off}")
+                      if len(raw) < 1:
+                          raise SystemExit(f"{path}@{off}: empty zlib payload")
                       pal_len = raw[0] + 1
                       if len(raw) != 1 + 2 * pal_len + w * h:
                           raise SystemExit(f"{path}@{off}: bad palette/index length")
@@ -278,10 +315,7 @@ jobs:
               if cursor != len(data):
                   raise SystemExit(f"{path}: trailing bytes after last blob")
 
-          expected_files: set[str] = {"thumbs.index.tsv"}
-          expected_dirs: set[str] = {"packs"}
-          prev_plat = ""
-          count = 0
+          expected_files, expected_dirs, prev_plat, count = {"thumbs.index.tsv"}, {"packs"}, "", 0
           for lineno, line in enumerate(lines[1:], start=2):
               cols = line.split("\t")
               if len(cols) != 10:
@@ -370,9 +404,7 @@ jobs:
           test "$(wc -c < out/thumbs.index.tsv.sig)" -eq 64
           openssl pkeyutl -verify -pubin -inkey thumbs.pub -rawin -in out/thumbs.index.tsv -sigfile out/thumbs.index.tsv.sig
           python3 -I -B - <<'PY_VERIFY_BUNDLE'
-          import hashlib
-          import os
-          import stat
+          import hashlib, os, re, stat
           from pathlib import Path
 
           out_dir = Path("out")
@@ -393,22 +425,28 @@ jobs:
                       raise SystemExit(f"non-regular or symlink under out/: {p}")
                   actual_files.add(p.relative_to(out_dir).as_posix())
 
-          idx_path = out_dir / "thumbs.index.tsv"
-          sig_path = out_dir / "thumbs.index.tsv.sig"
-          if idx_path.lstat().st_size > 65_536 or sig_path.lstat().st_size != 64:
+          raw_idx = (out_dir / "thumbs.index.tsv").read_bytes()
+          if len(raw_idx) < 1 or len(raw_idx) > 65_536 or (out_dir / "thumbs.index.tsv.sig").lstat().st_size != 64:
               raise SystemExit("invalid thumbs.index.tsv or signature size")
-          lines = idx_path.read_text(encoding="utf-8").splitlines()
+          try:
+              text = raw_idx.decode("utf-8")
+          except UnicodeDecodeError as err:
+              raise SystemExit(f"thumbs.index.tsv invalid UTF-8: {err}") from None
+          if "\r" in text or "\x00" in text or not text.endswith("\n"):
+              raise SystemExit("thumbs.index.tsv must be LF-only without NUL")
+          lines = text.split("\n")[:-1]
           if not lines or lines[0] != "platform\tcodec\twidth\theight\tentries\tblobs\tbytes\tsha256\tupdated_at\tpath":
               raise SystemExit("invalid thumbs.index.tsv header")
 
+          slug_re, uint_re, hex64_re = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$"), re.compile(r"^(?:0|[1-9][0-9]*)$"), re.compile(r"^[0-9a-f]{64}$")
           expected_files: set[str] = {"thumbs.index.tsv", "thumbs.index.tsv.sig"}
           for lineno, line in enumerate(lines[1:], start=2):
               cols = line.split("\t")
               if len(cols) != 10:
                   raise SystemExit(f"thumbs.index.tsv:{lineno}: expected 10 cols")
               plat, _codec, _w, _h, _ent, _blobs, bytes_s, sha, _upd, rel = cols
-              if rel != f"packs/{plat}.kgi1":
-                  raise SystemExit(f"thumbs.index.tsv:{lineno}: invalid path {rel!r}")
+              if not slug_re.match(plat) or not uint_re.match(bytes_s) or not hex64_re.match(sha) or rel != f"packs/{plat}.kgi1":
+                  raise SystemExit(f"thumbs.index.tsv:{lineno}: invalid row metadata")
               pack = out_dir / rel
               if not pack.exists() or not stat.S_ISREG(pack.lstat().st_mode):
                   raise SystemExit(f"missing or non-regular {pack}")
@@ -422,6 +460,7 @@ jobs:
           print(f"Verified signed bundle ({len(expected_files)} files, zero extras)")
           PY_VERIFY_BUNDLE
           rm -rf packs
+          rm -f thumbs.index.tsv thumbs.index.tsv.sig
           cp -R out/packs packs
           cp out/thumbs.index.tsv thumbs.index.tsv
           cp out/thumbs.index.tsv.sig thumbs.index.tsv.sig

@@ -211,6 +211,59 @@ class TestKgi1FormatAndPipeline(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "symlink"):
                 build_kgi1.verify_kgi1(link_p)
 
+        # 10. Empty zlib stream rejected cleanly for palette codecs.
+        empty_z = common.compress_zlib(b"")
+        empty_pack = build_kgi1.build_kgi1_bytes({"EMPTY": empty_z}, width=32, height=32, codec=1)
+        with self.assertRaisesRegex(ValueError, "pal_len_m1"):
+            build_kgi1.verify_kgi1_bytes(empty_pack)
+
+    def test_png_rejects_idat_zlib_bomb_invalid_depth_and_duplicate_ihdr(self):
+        def chunk(kind: bytes, payload: bytes) -> bytes:
+            crc = zlib.crc32(kind + payload) & 0xFFFF_FFFF
+            return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
+
+        def make_raw_png(w: int, h: int, depth: int, ctype: int, idat_payload: bytes, extra: list[bytes] | None = None) -> bytes:
+            ihdr = struct.pack(">IIBBBBB", w, h, depth, ctype, 0, 0, 0)
+            parts = [png_codec.PNG_SIG, chunk(b"IHDR", ihdr), *(extra or []), chunk(b"IDAT", idat_payload), chunk(b"IEND", b"")]
+            return b"".join(parts)
+
+        # 1. Reject PNG IDAT zlib bomb.
+        bomb_idat = zlib.compress(b"\x00" * (2 * 1024 * 1024), 9)
+        bomb_png = make_raw_png(32, 32, 8, 6, bomb_idat)
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            png_codec.decode_png_rgba(bomb_png)
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            png_codec.verify_png_bytes(bomb_png, 32, 32)
+        with self.assertRaisesRegex(ValueError, "exceeds"):
+            common.verify_zlib_stream(bomb_idat, max_packed=16_384, max_raw=4_096)
+
+        # 2. Invalid RFC 2083 (ctype, depth) combos including (3, 16).
+        plte = chunk(b"PLTE", b"\x00\x00\x00\xff\xff\xff")
+        for ctype, depth in ((3, 16), (2, 1), (2, 4), (4, 4), (6, 2)):
+            scan = zlib.compress(b"\x00" * (4 * (1 + 8)), 9)
+            bad_png = make_raw_png(4, 4, depth, ctype, scan, extra=[plte] if ctype == 3 else [])
+            with self.subTest(ctype=ctype, depth=depth):
+                with self.assertRaisesRegex(ValueError, "unsupported PNG"):
+                    png_codec.decode_png_rgba(bad_png)
+                with self.assertRaisesRegex(ValueError, "unsupported PNG"):
+                    png_codec.verify_png_bytes(bad_png, 4, 4)
+
+        # 3. Duplicate IHDR chunk rejected by both verifier and decoder.
+        ihdr_4x4 = struct.pack(">IIBBBBB", 4, 4, 8, 6, 0, 0, 0)
+        good_scan = zlib.compress(b"\x00" * (4 * (1 + 16)), 9)
+        dup_ihdr_png = make_raw_png(4, 4, 8, 6, good_scan, extra=[chunk(b"IHDR", ihdr_4x4)])
+        with self.assertRaisesRegex(ValueError, "duplicate PNG IHDR"):
+            png_codec.verify_png_bytes(dup_ihdr_png, 4, 4)
+        with self.assertRaisesRegex(ValueError, "duplicate PNG IHDR"):
+            png_codec.decode_png_rgba(dup_ihdr_png)
+
+        # 4. Trailing bytes after IDAT zlib stream rejected.
+        trailing_png = make_raw_png(4, 4, 8, 6, good_scan + b"junk")
+        with self.assertRaisesRegex(ValueError, "framing|trailing"):
+            png_codec.decode_png_rgba(trailing_png)
+        with self.assertRaisesRegex(ValueError, "framing|trailing"):
+            png_codec.verify_png_bytes(trailing_png, 4, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

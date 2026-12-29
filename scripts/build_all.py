@@ -2,11 +2,9 @@
 """Offline multi-platform compiler for 3DS, Hub, and all 25 Retro KGI1 atlases."""
 
 import argparse
-import collections
 import importlib.util
 import json
 import os
-import re
 import stat
 import sys
 from pathlib import Path
@@ -27,313 +25,19 @@ def _load(name: str):
 common = _load("common")
 build_kgi1 = _load("build_kgi1")
 build_thumbs_index = _load("build_thumbs_index")
+source_resolvers = _load("source_resolvers")
 
-DSDB_ICON_RE = re.compile(r"^db/3ds/([^/]+)/([0-9A-F]{16})/icon\.(png|jpg)$")
-MAX_META_JSON_BYTES = 262_144
-REGION_SUFFIX_RANK = {"E": 0, "P": 1, "A": 2, "W": 3, "Z": 4, "J": 5, "K": 6, "C": 7, "T": 8}
-RETRO_KEY_COLUMNS = ("key", "id", "crc", "serial", "romset", "md5")
-HUB_KEY_COLUMNS = ("key", "title_id_or_key", "title", "id")
-UNPREFERRED_TAG_RE = re.compile(r"\((?:Alt|Beta|Proto|Demo|Sample|Unl|Pirate|Virtual Console)[^)]*\)", re.IGNORECASE)
-DISC_OTHER_RE = re.compile(r"\((?:Disc|Disk)\s+(?!1\b)[0-9A-Za-z]+\)", re.IGNORECASE)
-REV_TAG_RE = re.compile(r"\((?:Rev\s+[0-9A-Za-z]+|v[0-9][0-9A-Za-z.]*)\)", re.IGNORECASE)
+index_libretro_repo = source_resolvers.index_libretro_repo
+parse_hub_manifest_rows = source_resolvers.parse_hub_manifest_rows
+resolve_3ds_icon_sources = source_resolvers.resolve_3ds_icon_sources
+resolve_hub_icon_sources = source_resolvers.resolve_hub_icon_sources
+resolve_retro_icon_sources = source_resolvers.resolve_retro_icon_sources
 
 
-def _iter_dsdb_paths(dsdb_dir: Path, tree_list: Path | None) -> list[str]:
-    if tree_list is not None:
-        raw = common.safe_read_regular_file(tree_list, max_bytes=common.MAX_FILE_BYTES)
-        if b"\x00" in raw:
-            return [entry.decode("utf-8", errors="surrogateescape") for entry in raw.split(b"\x00") if entry]
-        return [line.strip() for line in common.split_lf_lines(raw.decode("utf-8"), context=str(tree_list)) if line.strip()]
-    db_root = dsdb_dir / "db" / "3ds"
-    if not db_root.is_dir():
-        return []
-    found: list[str] = []
-    for p in sorted(db_root.rglob("*")):
-        st = os.lstat(p)
-        if stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"refusing symlink in 3dsdb: {p}")
-        if stat.S_ISREG(st.st_mode):
-            found.append(p.relative_to(dsdb_dir).as_posix())
-    return found
-
-
-def _read_dsdb_meta_product(dsdb_dir: Path, dsdb_real: Path, folder: str, tid: str) -> str | None:
-    cur = dsdb_dir
-    for part in ("db", "3ds", folder, tid, "meta.json"):
-        cur = cur / part
-        try:
-            st = os.lstat(cur)
-        except FileNotFoundError:
-            return None
-        if stat.S_ISLNK(st.st_mode):
-            raise ValueError(f"refusing symlink in 3dsdb meta path: {cur}")
-    if not Path(os.path.realpath(cur)).is_relative_to(dsdb_real):
-        raise ValueError(f"3dsdb meta.json escapes root: {cur}")
-    raw = common.safe_read_regular_file(cur, max_bytes=MAX_META_JSON_BYTES)
-    try:
-        obj = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(obj, dict):
-        return None
-    prod = obj.get("product_code")
-    return prod.strip() if isinstance(prod, str) else None
-
-
-def resolve_3ds_icon_sources(
-    games_tsv: Path,
-    dsdb_dir: Path,
-    *,
-    tree_list: Path | None = None,
-) -> dict[str, Path]:
-    """Map listed 3DS Title IDs to deduplicated `(kind, 3-char stem)` icon files."""
-    _, all_rows = common.read_tsv_dicts(games_tsv)
-    listed = [row for row in all_rows if row.get("kind") in common.LISTED_3DS_KINDS]
-    dsdb_real = Path(os.path.realpath(dsdb_dir))
-
-    # Index icon files by Title ID, folder, and format.
-    icon_candidates: dict[str, list[tuple[int, int, str, Path]]] = collections.defaultdict(list)
-    for rel in _iter_dsdb_paths(dsdb_dir, tree_list):
-        m = DSDB_ICON_RE.match(rel)
-        if not m:
-            continue
-        folder, tid, ext = m.group(1), m.group(2), m.group(3)
-        if folder not in common.DSDB_FOLDER_RANK:
-            continue
-        full = dsdb_dir / rel
-        if not full.exists():
-            continue
-        st = os.lstat(full)
-        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"refusing non-regular 3dsdb icon: {full}")
-        if not Path(os.path.realpath(full)).is_relative_to(dsdb_real):
-            raise ValueError(f"3dsdb icon escapes root: {full}")
-        ext_rank = 0 if ext == "png" else 1
-        icon_candidates[tid].append((common.DSDB_FOLDER_RANK[folder], ext_rank, folder, full))
-
-    own_icon: dict[str, tuple[int, int, Path]] = {}
-    stem_groups: dict[tuple[str, str], list[dict[str, str]]] = collections.defaultdict(list)
-
-    for row in sorted(listed, key=lambda r: r["title"]):
-        tid = common.canonicalize_key(row["title"])
-        kind = row["kind"]
-        tsv_product = (row.get("product") or "").strip()
-        tsv_stem = common.lending_stem_3ds(tsv_product)
-        if tsv_stem:
-            stem_groups[(kind, tsv_stem)].append(row)
-
-        cands = icon_candidates.get(tid)
-        if not cands:
-            continue
-        folder_rank, ext_rank, folder, icon_path = min(cands, key=lambda c: (c[0], c[1]))
-        meta_prod = _read_dsdb_meta_product(dsdb_dir, dsdb_real, folder, tid)
-        meta_stem = common.lending_stem_3ds(meta_prod)
-        # Drop 3dsdb icons whose meta.json product stem disagrees.
-        if tsv_stem and meta_stem and tsv_stem != meta_stem:
-            continue
-        own_icon[tid] = (folder_rank, ext_rank, icon_path)
-
-    # Pick one canonical icon per `(kind, 3-char stem)`.
-    stem_canonical: dict[tuple[str, str], Path] = {}
-    for group_key, group_rows in sorted(stem_groups.items()):
-        ranked: list[tuple[int, int, int, str, Path]] = []
-        for row in group_rows:
-            tid = common.canonicalize_key(row["title"])
-            found = own_icon.get(tid)
-            if found is None:
-                continue
-            code = (row.get("product") or "").split("-")[-1]
-            reg_char = code[-1:].upper() if len(code) == 4 else ""
-            reg_rank = REGION_SUFFIX_RANK.get(reg_char, 99)
-            folder_rank, ext_rank, icon_path = found
-            ranked.append((reg_rank, folder_rank, ext_rank, tid, icon_path))
-        if ranked:
-            ranked.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-            stem_canonical[group_key] = ranked[0][4]
-
-    resolved: dict[str, Path] = {}
-    for row in sorted(listed, key=lambda r: r["title"]):
-        tid = common.canonicalize_key(row["title"])
-        tsv_stem = common.lending_stem_3ds(row.get("product"))
-        if tsv_stem and (row["kind"], tsv_stem) in stem_canonical:
-            resolved[tid] = stem_canonical[(row["kind"], tsv_stem)]
-        elif tid in own_icon:
-            resolved[tid] = own_icon[tid][2]
-    return resolved
-
-
-def index_libretro_repo(repo_dir: Path) -> dict[str, tuple[int, Path]]:
-    """Index PNG thumbnails in a `libretro-thumbnails` repo preferring Boxarts > Titles > Snaps."""
-    if not repo_dir.is_dir():
-        return {}
-    repo_real = Path(os.path.realpath(repo_dir))
-    index: dict[str, tuple[int, Path]] = {}
-    for tier, folder in enumerate(common.LIBRETRO_FOLDERS):
-        folder_dir = repo_dir / folder
-        if not folder_dir.exists():
-            continue
-        st_dir = os.lstat(folder_dir)
-        if stat.S_ISLNK(st_dir.st_mode) or not stat.S_ISDIR(st_dir.st_mode):
-            raise ValueError(f"refusing non-directory libretro folder: {folder_dir}")
-        for entry in sorted(folder_dir.iterdir(), key=lambda p: p.name):
-            st = os.lstat(entry)
-            if stat.S_ISLNK(st.st_mode):
-                raise ValueError(f"refusing symlink in libretro repo: {entry}")
-            if not stat.S_ISREG(st.st_mode) or not entry.name.endswith(".png"):
-                continue
-            if not Path(os.path.realpath(entry)).is_relative_to(repo_real):
-                raise ValueError(f"libretro file escapes repo root: {entry}")
-            stem = entry.name[:-4]
-            if stem not in index:
-                index[stem] = (tier, entry)
-    return index
-
-
-def _retro_row_key(header: list[str], row: dict[str, str]) -> str | None:
-    for col in RETRO_KEY_COLUMNS:
-        if col in header:
-            val = (row.get(col) or "").strip()
-            if val:
-                return common.canonicalize_key(val)
-    return None
-
-
-def _retro_region_rank(name: str, region: str) -> int:
-    hay = f"{region} {name}".lower()
-    if "world" in hay:
-        return 0
-    if "usa" in hay:
-        return 1
-    if "europe" in hay:
-        return 2
-    if "japan" in hay:
-        return 3
-    return 4
-
-
-def _retro_release_rank(name: str) -> tuple[int, int, int]:
-    return (
-        1 if UNPREFERRED_TAG_RE.search(name) else 0,
-        1 if DISC_OTHER_RE.search(name) else 0,
-        1 if REV_TAG_RE.search(name) else 0,
-    )
-
-
-def resolve_retro_icon_sources(
-    table_specs: list[tuple[str, Path, Path | None]],
-    *,
-    dedup_base_title: bool = True,
-) -> dict[str, Path]:
-    """Resolve canonical retro keys to `libretro-thumbnails` PNGs with base-title dedup."""
-    repo_cache: dict[Path, dict[str, tuple[int, Path]]] = {}
-    records: list[tuple[str, str, str, str, tuple[int, Path] | None]] = []
-    seen_keys: set[str] = set()
-
-    for _table_key, tsv_path, repo_dir in table_specs:
-        if not tsv_path.is_file():
-            continue
-        thumb_index: dict[str, tuple[int, Path]] = {}
-        if repo_dir is not None and repo_dir.is_dir():
-            if repo_dir not in repo_cache:
-                repo_cache[repo_dir] = index_libretro_repo(repo_dir)
-            thumb_index = repo_cache[repo_dir]
-
-        header, rows = common.read_tsv_dicts(tsv_path)
-        for row in rows:
-            key = _retro_row_key(header, row)
-            name = (row.get("name") or "").strip()
-            if not key or not name or key in seen_keys:
-                continue
-            seen_keys.add(key)
-            clean_name = common.sanitize_thumbnail_name(name)
-            direct = thumb_index.get(clean_name)
-            region = (row.get("region") or "").strip()
-            base = common.normalize_base_title(name)
-            records.append((key, name, region, base, direct))
-
-    base_best: dict[str, tuple[tuple, Path]] = {}
-    if dedup_base_title:
-        for key, name, region, base, direct in records:
-            if direct is None or len(base) < 3:
-                continue
-            tier, path = direct
-            rank = (tier, _retro_region_rank(name, region), _retro_release_rank(name), key)
-            prev = base_best.get(base)
-            if prev is None or rank < prev[0]:
-                base_best[base] = (rank, path)
-
-    resolved: dict[str, Path] = {}
-    for key, _name, _region, base, direct in records:
-        if dedup_base_title and len(base) >= 3 and base in base_best:
-            resolved[key] = base_best[base][1]
-        elif direct is not None:
-            resolved[key] = direct[1]
-    return resolved
-
-
-def resolve_hub_icon_sources(
-    hub_tsv: Path,
-    *,
-    resolved_3ds: dict[str, Path] | None = None,
-    resolved_retro: dict[str, dict[str, Path]] | None = None,
-    systems_map: dict[str, str] | None = None,
-    libretro_dir: Path | None = None,
-) -> dict[str, Path]:
-    """Resolve `discovery.hub.tsv.gz` spotlight rows to `<PLATFORM>:<KEY>` icon paths."""
-    header, rows = common.read_tsv_maybe_gz(hub_tsv)
-    if "platform" not in header:
-        raise ValueError(f"{hub_tsv}: missing required 'platform' column")
-    key_col = next((c for c in HUB_KEY_COLUMNS if c in header), None)
-    if key_col is None:
-        raise ValueError(f"{hub_tsv}: missing key column (expected one of {HUB_KEY_COLUMNS})")
-
-    repo_cache: dict[str, dict[str, tuple[int, Path]]] = {}
-    resolved: dict[str, Path] = {}
-
-    for row in rows:
-        raw_plat = (row.get("platform") or "").strip().lower()
-        raw_key = (row.get(key_col) or "").strip()
-        if not raw_plat or not raw_key:
-            continue
-        canon_plat = common.canonical_platform_key(raw_plat)
-        common.validate_slug_ascii(canon_plat, context=f"{hub_tsv} platform")
-        canon_item = common.canonicalize_key(raw_key)
-        hub_key = common.canonicalize_key(f"{canon_plat}:{canon_item}")
-
-        override = (row.get("icon_path") or "").strip()
-        if override:
-            cand = Path(override)
-            if not cand.is_absolute():
-                cand = hub_tsv.parent / cand
-            if cand.is_file():
-                resolved[hub_key] = cand
-                continue
-
-        if canon_plat == "3ds":
-            if resolved_3ds and canon_item in resolved_3ds:
-                resolved[hub_key] = resolved_3ds[canon_item]
-            continue
-
-        if resolved_retro and canon_plat in resolved_retro and canon_item in resolved_retro[canon_plat]:
-            resolved[hub_key] = resolved_retro[canon_plat][canon_item]
-            continue
-
-        # Fallback: direct name match against libretro-thumbnails repo.
-        name = (row.get("name") or "").strip()
-        if name and libretro_dir is not None:
-            hint_tables = (raw_plat,) if raw_plat != canon_plat else common.RETRO_PLATFORM_TABLES.get(canon_plat, (canon_plat,))
-            clean = common.sanitize_thumbnail_name(name)
-            for tbl in hint_tables:
-                repo_name = common.resolve_thumb_repo(tbl, systems_map)
-                if not repo_name:
-                    continue
-                if repo_name not in repo_cache:
-                    repo_cache[repo_name] = index_libretro_repo(libretro_dir / repo_name)
-                hit = repo_cache[repo_name].get(clean)
-                if hit is not None:
-                    resolved[hub_key] = hit[1]
-                    break
-    return resolved
+def _assert_real_dir(path: Path, label: str) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"refusing symlink or non-directory {label}: {path}")
 
 
 def build_all_packs(
@@ -375,6 +79,8 @@ def build_all_packs(
         retro_wanted = sorted(common.RETRO_PLATFORM_TABLES)
 
     if retro_tables_dir and retro_tables_dir.is_dir() and libretro_dir and libretro_dir.is_dir():
+        _assert_real_dir(retro_tables_dir, "retro tables dir")
+        _assert_real_dir(libretro_dir, "libretro dir")
         for plat in sorted(set(retro_wanted)):
             common.validate_slug_ascii(plat, context="retro platform")
             specs = [
@@ -384,7 +90,7 @@ def build_all_packs(
             ]
             if not specs:
                 continue
-            mapping = resolve_retro_icon_sources(specs, dedup_base_title=True)
+            mapping = resolve_retro_icon_sources(specs, dedup_base_title=True, libretro_root=libretro_dir)
             resolved_retro[plat] = mapping
             if plat in selected and mapping:
                 results[plat] = build_kgi1.compile_kgi1_from_sources(

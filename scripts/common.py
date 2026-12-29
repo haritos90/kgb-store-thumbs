@@ -9,6 +9,7 @@ import re
 import stat
 import struct
 import sys
+import tempfile
 import unicodedata
 import zlib
 from pathlib import Path
@@ -58,7 +59,9 @@ U64_MAX = 0xFFFF_FFFF_FFFF_FFFF
 
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+ICON_HASH_HEX_RE = re.compile(r"^[0-9a-f]{16}$")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 TITLE_ID_RE = re.compile(r"^[0-9A-F]{16}$")
 STEM3_RE = re.compile(r"^[A-Z0-9]{3}$")
 # Matches retro-games-info/table.jq `def clean`.
@@ -86,7 +89,7 @@ RETRO_PLATFORM_TABLES: dict[str, tuple[str, ...]] = {
     "gba": ("gba",),
     "gb": ("gb",),
     "gbc": ("gbc",),
-    "nes": ("nes",),
+    "nes": ("nes", "fds"),
     "snes": ("snes",),
     "md": ("md",),
     "sms": ("sms",),
@@ -234,6 +237,13 @@ def lending_stem_3ds(product: str | None) -> str | None:
     return prefix if STEM3_RE.match(prefix) else None
 
 
+def validate_repo_name(repo: str, *, context: str = "libretro-thumbnails repo") -> str:
+    """Ensure a libretro-thumbnails repository leaf is safe."""
+    if not REPO_NAME_RE.match(repo) or ".." in repo or "/" in repo or "\\" in repo:
+        raise ValueError(f"{context}: unsafe repo name {repo!r}")
+    return repo
+
+
 def parse_systems_tsv(path: Path) -> dict[str, str]:
     """Parse `retro-games-info/systems.tsv` into `{table_key: libretro_repo}`."""
     _, rows = read_tsv_dicts(path)
@@ -242,15 +252,16 @@ def parse_systems_tsv(path: Path) -> dict[str, str]:
         key = (row.get("key") or "").strip()
         repo = (row.get("thumbnails") or "").strip()
         if key and repo and repo != "-":
-            mapping[key] = repo
+            mapping[key] = validate_repo_name(repo, context=f"{path} thumbnails")
     return mapping
 
 
 def resolve_thumb_repo(table_key: str, systems_map: dict[str, str] | None = None) -> str | None:
     """Resolve exact `libretro-thumbnails` repo name for one table key."""
     if systems_map and table_key in systems_map:
-        return systems_map[table_key]
-    return FALLBACK_THUMB_REPOS.get(table_key)
+        return validate_repo_name(systems_map[table_key], context=f"systems_map[{table_key!r}]")
+    repo = FALLBACK_THUMB_REPOS.get(table_key)
+    return validate_repo_name(repo, context=f"fallback[{table_key!r}]") if repo is not None else None
 
 
 def compress_zlib(raw: bytes) -> bytes:
@@ -281,11 +292,16 @@ def verify_zlib_stream(
     dec = zlib.decompressobj(wbits=zlib.MAX_WBITS)
     try:
         raw = dec.decompress(packed, max_raw + 1)
-        raw += dec.flush()
     except zlib.error as err:
         raise ValueError(f"{context}: corrupt zlib stream: {err}") from None
-
     if len(raw) > max_raw or dec.unconsumed_tail:
+        raise ValueError(f"{context}: decompressed size exceeds {max_raw}")
+    if not dec.eof:
+        try:
+            raw += dec.flush()
+        except zlib.error as err:
+            raise ValueError(f"{context}: corrupt zlib stream: {err}") from None
+    if len(raw) > max_raw:
         raise ValueError(f"{context}: decompressed size exceeds {max_raw}")
     if not dec.eof:
         raise ValueError(f"{context}: truncated zlib stream before EOF")
@@ -295,6 +311,65 @@ def verify_zlib_stream(
     if packed[-4:] != expected_adler:
         raise ValueError(f"{context}: Adler-32 trailer mismatch")
     return raw
+
+
+def parse_safe_rel_parts(rel_path: str, *, context: str = "path") -> tuple[str, ...]:
+    """Split a safe relative POSIX path rejecting absolutes, `.`, `..`, NUL, and `\\`."""
+    if not rel_path or "\x00" in rel_path or "\\" in rel_path:
+        raise ValueError(f"{context}: unsafe relative path {rel_path!r}")
+    if rel_path.startswith("/") or (len(rel_path) >= 2 and rel_path[1] == ":") or Path(rel_path).is_absolute():
+        raise ValueError(f"{context}: absolute path forbidden {rel_path!r}")
+    parts = rel_path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"{context}: invalid path segment in {rel_path!r}")
+    return tuple(parts)
+
+
+def safe_child_path(
+    root: Path,
+    rel_parts: tuple[str, ...] | list[str] | str,
+    *,
+    expect: str = "file",
+    missing_ok: bool = False,
+    root_real: Path | None = None,
+    context: str = "path",
+) -> Path | None:
+    """Resolve child under `root`, checking every component via `os.lstat` and `realpath`."""
+    if expect not in ("file", "dir"):
+        raise ValueError(f"{context}: invalid expect mode {expect!r}")
+    parts = parse_safe_rel_parts(rel_parts, context=context) if isinstance(rel_parts, str) else tuple(rel_parts)
+    if not parts or any(not p or p in (".", "..") or "/" in p or "\\" in p or "\x00" in p for p in parts):
+        raise ValueError(f"{context}: unsafe relative parts {parts!r}")
+    try:
+        st_root = os.lstat(root)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise ValueError(f"{context}: missing root {root}") from None
+    if stat.S_ISLNK(st_root.st_mode) or not stat.S_ISDIR(st_root.st_mode):
+        raise ValueError(f"{context}: refusing symlink or non-directory root {root}")
+    base_real = root_real if root_real is not None else Path(os.path.realpath(root))
+    cur = root
+    for idx, part in enumerate(parts):
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            if missing_ok:
+                return None
+            raise ValueError(f"{context}: missing path {cur}") from None
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"{context}: refusing symlink {cur}")
+        if idx < len(parts) - 1:
+            if not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"{context}: non-directory component {cur}")
+        elif expect == "file" and not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{context}: refusing non-regular file {cur}")
+        elif expect == "dir" and not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"{context}: refusing non-directory {cur}")
+    if not Path(os.path.realpath(cur)).is_relative_to(base_real):
+        raise ValueError(f"{context}: path escapes root {cur}")
+    return cur
 
 
 def safe_read_regular_file(path: Path, *, max_bytes: int) -> bytes:
@@ -358,8 +433,8 @@ def read_tsv_dicts(path: Path) -> tuple[list[str], list[dict[str, str]]]:
     return parse_tsv_text(raw, context=str(path))
 
 
-def read_tsv_maybe_gz(path: Path) -> tuple[list[str], list[dict[str, str]]]:
-    """Read a plain or gzipped UTF-8 LF-only TSV file with size bounds."""
+def read_text_maybe_gz(path: Path) -> str:
+    """Read a plain or gzipped UTF-8 file with strict size bounds."""
     data = safe_read_regular_file(path, max_bytes=MAX_RAW_TSV_BYTES)
     if data.startswith(b"\x1f\x8b"):
         if len(data) > MAX_GZIP_BYTES:
@@ -368,10 +443,13 @@ def read_tsv_maybe_gz(path: Path) -> tuple[list[str], list[dict[str, str]]]:
             raw_bytes = gz.read(MAX_RAW_TSV_BYTES + 1)
         if len(raw_bytes) > MAX_RAW_TSV_BYTES:
             raise ValueError(f"{path}: decompressed TSV exceeds {MAX_RAW_TSV_BYTES} bytes")
-        raw = raw_bytes.decode("utf-8")
-    else:
-        raw = data.decode("utf-8")
-    return parse_tsv_text(raw, context=str(path))
+        return raw_bytes.decode("utf-8")
+    return data.decode("utf-8")
+
+
+def read_tsv_maybe_gz(path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    """Read a plain or gzipped UTF-8 LF-only TSV file with size bounds."""
+    return parse_tsv_text(read_text_maybe_gz(path), context=str(path))
 
 
 def parse_tsv_text(text: str, *, context: str = "TSV") -> tuple[list[str], list[dict[str, str]]]:
@@ -392,6 +470,19 @@ def parse_tsv_text(text: str, *, context: str = "TSV") -> tuple[list[str], list[
 def write_bytes_atomic(path: Path, data: bytes) -> None:
     """Create parent directories and atomically replace `path`."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            dir=path.parent,
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(data)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise

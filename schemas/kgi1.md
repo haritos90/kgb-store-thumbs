@@ -70,11 +70,29 @@ RGB565 conversion rules (exact round-trip across all 65,536 values):
 | `hub` | `48x48` | Uppercased `<PLATFORM>:<KEY>` (`3DS:00040000FFF00100`, `GBA:010035A8`) | Spotlight entries listed in `discovery.hub.tsv.gz`, sourced from `3dsdb` and `libretro-thumbnails` |
 | 25 retro packs | `32x32` | Uppercased primary catalog key from `retro-games-info` (`crc`, `serial`, or `romset`) | `libretro-thumbnails` mapped via `retro-games-info/systems.tsv` (`Named_Boxarts` -> `Named_Titles` -> `Named_Snaps`); sanitized with `&*/:\`"<>?\|` -> `_`; deduplicated by normalized base title (`len >= 3`) and content hash |
 
-The 25 retro platform packs match KGB's Store catalog keys: `ds` (`nds` + `dsi`), `gba`, `gb`, `gbc`, `nes`, `snes`, `md`, `sms`, `gg`, `pce`, `psx`, `arcade` (`fbneo` + `mame2003` + `mame2000`), `vb`, `fds`, `ngp`, `ngpc`, `ws`, `wsc`, `a2600`, `a7800`, `lynx`, `32x`, `megacd`, `sg1000`, and `n64`.
+The 25 retro platform packs match KGB's Store catalog keys: `ds` (`nds` + `dsi`), `gba`, `gb`, `gbc`, `nes` (`nes` + `fds`), `snes`, `md`, `sms`, `gg`, `pce`, `psx`, `arcade` (`fbneo` + `mame2003` + `mame2000`), `vb`, `fds`, `ngp`, `ngpc`, `ws`, `wsc`, `a2600`, `a7800`, `lynx`, `32x`, `megacd`, `sg1000`, and `n64`.
 
 ## 3. Spotlight hub input (`discovery.hub.tsv.gz`)
 
-`scripts/build_all.py --hub-tsv` reads either gzipped or plain UTF-8 LF-only TSV files whose header contains `platform` and a key column (`key`, `title_id_or_key`, `title`, or `id`), plus optional `name` and `icon_path` columns. Platform aliases (`nds`/`dsi` -> `ds`, `fbneo`/`mame2003`/`mame2000` -> `arcade`, `sg` -> `sg1000`) normalize to canonical store platform keys for the `<platform>:<key>` hub index while retaining table hints for upstream artwork lookup.
+`scripts/build_all.py --hub-tsv` reads either gzipped or plain UTF-8 LF-only spotlight manifests in the `kgb-hub\t1` multi-record wire format, and also supports flat TSV override manifests with strict header and path validation.
+
+### 3.1 `kgb-hub\t1` multi-record wire format
+
+Line 1 must equal `kgb-hub\t1`, followed by LF-delimited typed records whose column counts and cross-references are strictly validated:
+
+| Record | Columns | Layout |
+| --- | --- | --- |
+| `S` | `8` | `S\t<slug>\t<kind>\t<title>\t<subtitle>\t<platform_filter>\t<mood_mask>\t<item_count>` |
+| `G` | `14` | `G\t<idx>\t<platform>\t<key>\t<name>\t<year>\t<publisher>\t<genre>\t<col8>\t<col9>\t<col10>\t<flags>\t<score>\t<icon_hash_hex>` |
+| `R` | `5` | `R\t<shelf_slug>\t<rank>\t<game_idx>\t<blurb>` |
+
+`G` records must carry sequential 0-based `<idx>` values, non-empty `<platform>` and `<key>` fields, and an optional 16-hex `<icon_hash_hex>` matching `SHA-256(key.strip().upper())[0..8]`. Every `R` record must reference an existing `S` `<shelf_slug>` and valid `G` `<game_idx>`.
+
+### 3.2 Flat-TSV override format and platform normalization
+
+Flat TSV override inputs must provide a `platform` header column and a key column (`key`, `title_id_or_key`, `title`, or `id`), plus optional `name` and `icon_path` columns. Any `icon_path` must be a safe relative POSIX path under the manifest directory with no `.`, `..`, NUL, `\`, symlinks, or root escapes.
+
+Platform aliases (`nds`/`dsi` -> `ds`, `fbneo`/`mame2003`/`mame2000` -> `arcade`, `sg` -> `sg1000`) normalize to canonical store platform keys for the `<platform>:<key>` hub index while retaining table hints for upstream artwork lookup.
 
 ## 4. Signed master manifest (`thumbs.index.tsv`)
 

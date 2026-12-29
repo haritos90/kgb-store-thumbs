@@ -18,6 +18,7 @@ Opt-in, Ed25519-signed companion thumbnail icon atlases (`KGI1`) for KGB. Packs 
 | [`scripts/img_quant.py`](scripts/img_quant.py) | Aspect-preserving Lanczos framing (Pillow + pure-Python fallback) and deterministic median-cut RGB565 quantizer |
 | [`scripts/build_kgi1.py`](scripts/build_kgi1.py) | Deterministic `KGI1` pack compiler (Pillow Lanczos + median-cut with pure-Python fallback) and pure-Python binary verifier |
 | [`scripts/fetch_sources.py`](scripts/fetch_sources.py) | Hardened upstream fetcher pinning `3ds-games-info` and `retro-games-info` Ed25519 keys, sparse `ghost-land/3dsdb`, and `libretro-thumbnails` |
+| [`scripts/source_resolvers.py`](scripts/source_resolvers.py) | Hardened `3dsdb`, `libretro-thumbnails`, and `kgb-hub` icon source indexers with component-wise symlink/root containment checks |
 | [`scripts/build_all.py`](scripts/build_all.py) | Offline multi-platform compiler emitting `packs/3ds.kgi1`, `packs/hub.kgi1`, and all 25 retro `packs/<sys>.kgi1` atlases |
 | [`scripts/build_thumbs_index.py`](scripts/build_thumbs_index.py) | Deterministic `thumbs.index.tsv` generator and strict end-to-end validator |
 | [`tests/`](tests/) | Offline synthetic unit, determinism, corruption, workflow-security, and repository-hygiene tests |

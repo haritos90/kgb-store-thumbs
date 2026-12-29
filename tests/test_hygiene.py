@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 if __package__:
@@ -244,6 +245,8 @@ class TestRepositoryHygiene(unittest.TestCase):
         self.assertIn("PY_VERIFY_BUNDLE", pub_job)
         self.assertNotIn("pip install", pub_job)
         self.assertIn("GIT_CONFIG_COUNT=1", pub_job)
+        self.assertIn("rm -f thumbs.index.tsv thumbs.index.tsv.sig", pub_job)
+        self.assertLess(pub_job.index("rm -f thumbs.index.tsv thumbs.index.tsv.sig"), pub_job.index("cp out/thumbs.index.tsv"))
         self.assertEqual(pub_job.count("github.token"), 1)
         self.assertGreater(pub_job.index("github.token"), pub_job.index("PY_VERIFY_BUNDLE"))
 
@@ -329,32 +332,50 @@ class TestRepositoryHygiene(unittest.TestCase):
             lines[1] = "\t".join(cols)
             idx.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        def mut_bad_zlib_crc_valid_sha(w: Path) -> None:
-            p = w / "out" / "packs" / "3ds.kgi1"
-            d = bytearray(p.read_bytes())
-            d[-1] ^= 0xFF
-            p.write_bytes(bytes(d))
-            sha = synth.load_script("common").sha256_bytes(bytes(d))
+        common_mod = synth.load_script("common")
+
+        def refresh_row(w: Path, row_idx: int, pack_name: str, data: bytes) -> None:
+            (w / "out" / "packs" / pack_name).write_bytes(data)
             idx = w / "out" / "thumbs.index.tsv"
             lines = idx.read_text(encoding="utf-8").splitlines()
-            cols = lines[1].split("\t")
-            cols[7] = sha
-            lines[1] = "\t".join(cols)
+            cols = lines[row_idx].split("\t")
+            cols[6], cols[7] = str(len(data)), common_mod.sha256_bytes(data)
+            lines[row_idx] = "\t".join(cols)
             idx.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+        def png_chunk(kind: bytes, payload: bytes) -> bytes:
+            crc = zlib.crc32(kind + payload) & 0xFFFF_FFFF
+            return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
+
+        def mut_bad_zlib_crc_valid_sha(w: Path) -> None:
+            d = bytearray((w / "out" / "packs" / "3ds.kgi1").read_bytes())
+            d[-1] ^= 0xFF
+            refresh_row(w, 1, "3ds.kgi1", bytes(d))
+
         def mut_bad_pal_index(w: Path) -> None:
-            p = w / "out" / "packs" / "3ds.kgi1"
             bad_raw = bytes([0]) + struct.pack("<H", 0xFFFF) + bytes([2] * (48 * 48))
-            bad_blob = synth.load_script("common").compress_zlib(bad_raw)
-            data = build_kgi1.build_kgi1_bytes({"00040000FFF00100": bad_blob}, width=48, height=48, codec=1)
-            p.write_bytes(data)
-            sha = synth.load_script("common").sha256_bytes(data)
-            idx = w / "out" / "thumbs.index.tsv"
-            lines = idx.read_text(encoding="utf-8").splitlines()
-            cols = lines[1].split("\t")
-            cols[6], cols[7] = str(len(data)), sha
-            lines[1] = "\t".join(cols)
-            idx.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            data = build_kgi1.build_kgi1_bytes({"00040000FFF00100": common_mod.compress_zlib(bad_raw)}, width=48, height=48, codec=1)
+            refresh_row(w, 1, "3ds.kgi1", data)
+
+        def mut_empty_zlib(w: Path) -> None:
+            data = build_kgi1.build_kgi1_bytes({"00040000FFF00100": common_mod.compress_zlib(b"")}, width=48, height=48, codec=1)
+            refresh_row(w, 1, "3ds.kgi1", data)
+
+        def mut_forged_png(blob: bytes):
+            def _apply(w: Path) -> None:
+                data = build_kgi1.build_kgi1_bytes({"DEADBEEF": blob}, width=32, height=32, codec=0)
+                refresh_row(w, 3, "nes.kgi1", data)
+
+            return _apply
+
+        sig = b"\x89PNG\r\n\x1a\n"
+        ihdr32 = png_chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 6, 0, 0, 0))
+        good_idat32 = png_chunk(b"IDAT", zlib.compress(b"\x00" * (32 * (1 + 128)), 9))
+        iend = png_chunk(b"IEND", b"")
+        bad_crc_idat = bytearray(good_idat32)
+        bad_crc_idat[-1] ^= 0x01
+        bad_depth_ihdr = png_chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 16, 3, 0, 0, 0))
+        bomb_idat = png_chunk(b"IDAT", zlib.compress(b"\x00" * (128 * 1024), 9))
 
         for label, mutator in (
             ("corrupt header CRC32", mut_bad_crc),
@@ -364,6 +385,13 @@ class TestRepositoryHygiene(unittest.TestCase):
             ("unsorted index with valid sha256", mut_unsorted_pack),
             ("corrupt zlib with valid sha256", mut_bad_zlib_crc_valid_sha),
             ("out-of-range palette index", mut_bad_pal_index),
+            ("empty zlib payload", mut_empty_zlib),
+            ("forged header-only PNG", mut_forged_png(sig + ihdr32 + b"\x00" * 16)),
+            ("PNG bad IDAT CRC", mut_forged_png(sig + ihdr32 + bytes(bad_crc_idat) + iend)),
+            ("PNG duplicate IHDR", mut_forged_png(sig + ihdr32 + ihdr32 + good_idat32 + iend)),
+            ("PNG invalid ctype3 depth16", mut_forged_png(sig + bad_depth_ihdr + png_chunk(b"PLTE", b"\x00\x00\x00") + good_idat32 + iend)),
+            ("PNG trailing bytes after IEND", mut_forged_png(sig + ihdr32 + good_idat32 + iend + b"X")),
+            ("PNG IDAT zlib bomb", mut_forged_png(sig + ihdr32 + bomb_idat + iend)),
         ):
             with self.subTest(sign_case=label), tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
@@ -371,12 +399,23 @@ class TestRepositoryHygiene(unittest.TestCase):
                 mutator(work)
                 res = run_py(sign_py, work)
                 self.assertNotEqual(res.returncode, 0, msg=f"PY_SIGN_VALIDATE accepted {label}")
+                self.assertNotIn("Traceback", res.stderr, msg=f"Unhandled crash on {label}: {res.stderr}")
+
+        def mut_crlf_index(w: Path) -> None:
+            idx = w / "out" / "thumbs.index.tsv"
+            idx.write_bytes(idx.read_bytes().replace(b"\n", b"\r\n"))
+
+        def mut_bad_slug_index(w: Path) -> None:
+            idx = w / "out" / "thumbs.index.tsv"
+            idx.write_text(idx.read_text(encoding="utf-8").replace("\n3ds\t", "\nBAD_PLAT\t"), encoding="utf-8")
 
         # Adversarial mutations must fail PY_VERIFY_BUNDLE too.
         for label, mutator in (
             ("smuggled file", mut_smuggled_file),
             ("symlinked pack", mut_symlink_pack),
             ("tampered pack bytes", mut_bad_crc),
+            ("CRLF manifest", mut_crlf_index),
+            ("invalid platform slug", mut_bad_slug_index),
         ):
             with self.subTest(pub_case=label), tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)

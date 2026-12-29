@@ -34,7 +34,7 @@ GIT_SAFE_OPTS = (
     "-c",
     "protocol.https.allow=always",
 )
-REPO_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+REPO_NAME_RE = common.REPO_NAME_RE
 TABLE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 URL_3DS_GAMES_INFO = "https://github.com/haritos90/3ds-games-info.git"
@@ -42,12 +42,19 @@ URL_RETRO_GAMES_INFO = "https://github.com/haritos90/retro-games-info.git"
 URL_3DSDB = "https://github.com/ghost-land/3dsdb.git"
 URL_LIBRETRO_THUMBS = "https://github.com/libretro-thumbnails/{repo}.git"
 
+validate_repo_name = common.validate_repo_name
 
-def validate_repo_name(repo: str) -> str:
-    """Ensure a libretro-thumbnails repository leaf is safe."""
-    if not REPO_NAME_RE.match(repo) or ".." in repo:
-        raise ValueError(f"unsafe libretro-thumbnails repo name: {repo!r}")
-    return repo
+
+def _strip_git_dir(repo_dir: Path) -> None:
+    git_dir = repo_dir / ".git"
+    try:
+        st = os.lstat(git_dir)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        git_dir.unlink()
+    else:
+        shutil.rmtree(git_dir)
 
 
 def build_safe_git_cmd(*args: str) -> list[str]:
@@ -153,9 +160,25 @@ def verify_retro_tables_against_index(tables_dir: Path, required_tables: set[str
     return checked
 
 
+def verified_retro_table_names(tables_dir: Path) -> set[str]:
+    """Return table keys present as regular `*.tsv` files in verified `tables/`."""
+    found: set[str] = set()
+    for entry in sorted(tables_dir.iterdir(), key=lambda p: p.name):
+        if entry.name in ("index.tsv", "index.tsv.sig"):
+            continue
+        st = os.lstat(entry)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"non-regular entry under retro tables/: {entry.name!r}")
+        if entry.name.endswith(".tsv"):
+            found.add(entry.name[:-4])
+    return found
+
+
 def select_required_tables_and_repos(
     platforms: list[str],
     systems_map: dict[str, str],
+    *,
+    available_tables: set[str] | frozenset[str] | None = None,
 ) -> tuple[list[str], dict[str, str]]:
     """Resolve sorted retro table keys and deduplicated `{table_key: repo}` map."""
     tables: set[str] = set()
@@ -166,6 +189,8 @@ def select_required_tables_and_repos(
             tables.update(common.RETRO_PLATFORM_TABLES[plat])
         else:
             tables.add(plat)
+    if available_tables is not None:
+        tables &= set(available_tables)
     sorted_tables = sorted(tables)
     repos: dict[str, str] = {}
     for tbl in sorted_tables:
@@ -270,6 +295,7 @@ def fetch_3dsdb(dest: Path, commit_file: Path, tree_file: Path, *, pinned_commit
 
     _run_cmd(["git", "-C", str(dest), "sparse-checkout", "set", "--no-cone", *dsdb_sparse_patterns()])
     _run_cmd(build_safe_git_cmd("-C", str(dest), "checkout", "--quiet", commit))
+    _strip_git_dir(dest)
     return commit
 
 
@@ -295,6 +321,7 @@ def fetch_libretro_repo(repo: str, dest: Path) -> None:
     patterns = [f"/{folder}/" for folder in common.LIBRETRO_FOLDERS]
     _run_cmd(["git", "-C", str(dest), "sparse-checkout", "set", "--no-cone", *patterns])
     _run_cmd(build_safe_git_cmd("-C", str(dest), "checkout", "--quiet", "HEAD"))
+    _strip_git_dir(dest)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -336,8 +363,12 @@ def main(argv: list[str] | None = None) -> int:
     retro_selected = [p for p in platforms if p not in ("3ds", "hub")]
     if not args.skip_retro and (retro_selected or "hub" in platforms):
         target_retro = retro_selected or sorted(common.RETRO_PLATFORM_TABLES)
-        systems_map = fetch_retro_games_info(out_dir / "retro-games-info", target_retro)
-        _, table_to_repo = select_required_tables_and_repos(target_retro, systems_map)
+        retro_dir = out_dir / "retro-games-info"
+        systems_map = fetch_retro_games_info(retro_dir, target_retro)
+        present_tables = verified_retro_table_names(retro_dir / "tables")
+        _, table_to_repo = select_required_tables_and_repos(
+            target_retro, systems_map, available_tables=present_tables
+        )
         libretro_root = out_dir / "libretro-thumbnails"
         libretro_root.mkdir(parents=True, exist_ok=True)
         unique_repos = sorted(set(table_to_repo.values()))

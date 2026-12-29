@@ -7,6 +7,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 if __package__:
     from . import synth
@@ -48,16 +49,48 @@ class TestSanitizationAndMetadata(unittest.TestCase):
 
     def test_all_25_retro_platforms_resolve_cleanly(self):
         self.assertEqual(len(common.RETRO_PLATFORM_TABLES), 25)
+        self.assertEqual(common.RETRO_PLATFORM_TABLES["nes"], ("nes", "fds"))
+        self.assertEqual(common.RETRO_PLATFORM_TABLES["fds"], ("fds",))
+        nes_tables, nes_repos = fetch_sources.select_required_tables_and_repos(["nes"], {})
+        self.assertEqual(nes_tables, ["fds", "nes"])
+        self.assertEqual(sorted(nes_repos), ["fds", "nes"])
+
         tables, repos = fetch_sources.select_required_tables_and_repos(sorted(common.RETRO_PLATFORM_TABLES), {})
         self.assertGreaterEqual(len(tables), 25)
         for tbl in tables:
             self.assertIn(tbl, repos, msg=f"missing thumbnail repo for {tbl}")
             self.assertEqual(fetch_sources.validate_repo_name(repos[tbl]), repos[tbl])
 
+        # Absent retro tables (such as megacd) are skipped.
+        present = set(tables) - {"megacd"}
+        filtered_tables, filtered_repos = fetch_sources.select_required_tables_and_repos(
+            sorted(common.RETRO_PLATFORM_TABLES), {}, available_tables=present
+        )
+        self.assertNotIn("megacd", filtered_tables)
+        self.assertNotIn("megacd", filtered_repos)
+
         with self.assertRaises(ValueError):
             fetch_sources.validate_repo_name("../evil")
         with self.assertRaises(ValueError):
             fetch_sources.validate_repo_name("bad/slash")
+
+    def test_fetch_libretro_repo_strips_git_dir_after_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "Nintendo_-_Game_Boy"
+
+            def fake_run(cmd: list[str], *, cwd: Path | None = None):
+                if "clone" in cmd:
+                    (dest / ".git" / "objects" / "pack").mkdir(parents=True, exist_ok=True)
+                    (dest / ".git" / "HEAD").write_text("ref: refs/heads/master\n", encoding="utf-8")
+                elif "checkout" in cmd:
+                    (dest / "Named_Boxarts").mkdir(parents=True, exist_ok=True)
+                    (dest / "Named_Boxarts" / "Sample.png").write_bytes(b"png")
+                return mock.Mock(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(fetch_sources, "_run_cmd", side_effect=fake_run):
+                fetch_sources.fetch_libretro_repo("Nintendo_-_Game_Boy", dest)
+            self.assertFalse((dest / ".git").exists())
+            self.assertTrue((dest / "Named_Boxarts" / "Sample.png").is_file())
 
     def test_safe_git_command_and_table_hash_verifiers(self):
         cmd = fetch_sources.build_safe_git_cmd("clone", "https://example.org/repo.git")
@@ -88,6 +121,7 @@ class TestSanitizationAndMetadata(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(fetch_sources.verify_retro_tables_against_index(tables_dir, {"gba"}), 1)
+            self.assertEqual(fetch_sources.verified_retro_table_names(tables_dir), {"gba"})
 
             # Smuggled extra file under tables/ must fail.
             (tables_dir / "rogue.tsv").write_text("x\n", encoding="utf-8")
@@ -133,7 +167,9 @@ class TestEndToEndOfflineBuild(unittest.TestCase):
             "nds\tNDS\tNintendo_-_Nintendo_DS\tNDS\n"
             "dsi\tDSi\tNintendo_-_Nintendo_DSi\tDSi\n"
             "fbneo\tFBNeo\tFBNeo_-_Arcade_Games\tFBNeo\n"
-            "mame2003\tMAME\tMAME\tMAME\n",
+            "mame2003\tMAME\tMAME\tMAME\n"
+            "nes\tNES\tNintendo_-_Nintendo_Entertainment_System\tNES\n"
+            "fds\tFDS\tNintendo_-_Family_Computer_Disk_System\tFDS\n",
             encoding="utf-8",
         )
         (tables_dir / "gba.tsv").write_text(
@@ -164,6 +200,16 @@ class TestEndToEndOfflineBuild(unittest.TestCase):
         (tables_dir / "fbneo.tsv").write_text(
             "romset\tname\tyear\tpublisher\tkinds\n"
             "astrop\tAstro Pulse (World)\t1991\tHarbor Soft\tbts\n",
+            encoding="utf-8",
+        )
+        (tables_dir / "nes.tsv").write_text(
+            "crc\tname\tregion\n"
+            "11223344\tCopper Castle (USA)\tUSA\n",
+            encoding="utf-8",
+        )
+        (tables_dir / "fds.tsv").write_text(
+            "crc\tname\tregion\n"
+            "55667788\tAmber Disk Saga (Japan)\tJapan\n",
             encoding="utf-8",
         )
 
@@ -198,6 +244,14 @@ class TestEndToEndOfflineBuild(unittest.TestCase):
             lr / "FBNeo_-_Arcade_Games" / "Named_Boxarts" / "Astro Pulse (World).png",
             synth.make_cover_png(100, 140, accent=(200, 40, 180)),
         )
+        synth.write_png(
+            lr / "Nintendo_-_Nintendo_Entertainment_System" / "Named_Boxarts" / "Copper Castle (USA).png",
+            synth.make_cover_png(110, 150, accent=(220, 120, 30)),
+        )
+        synth.write_png(
+            lr / "Nintendo_-_Family_Computer_Disk_System" / "Named_Boxarts" / "Amber Disk Saga (Japan).png",
+            synth.make_cover_png(120, 120, accent=(180, 190, 40)),
+        )
 
         # 4. Synthetic discovery.hub.tsv.gz spotlight manifest.
         hub_text = (
@@ -222,13 +276,13 @@ class TestEndToEndOfflineBuild(unittest.TestCase):
                 "systems_tsv": root / "retro-games-info" / "systems.tsv",
                 "libretro_dir": root / "libretro-thumbnails",
                 "hub_tsv": root / "discovery.hub.tsv.gz",
-                "platforms": ["3ds", "gba", "psx", "ds", "arcade", "hub"],
+                "platforms": ["3ds", "gba", "psx", "ds", "arcade", "nes", "fds", "hub"],
                 "updated_at": 1700000000,
             }
             res1 = build_all.build_all_packs(out_dir=out1, **kwargs)
             res2 = build_all.build_all_packs(out_dir=out2, **kwargs)
 
-            self.assertEqual(sorted(res1), ["3ds", "arcade", "ds", "gba", "hub", "psx"])
+            self.assertEqual(sorted(res1), ["3ds", "arcade", "ds", "fds", "gba", "hub", "nes", "psx"])
             # 3DS: 4 entries, 2 deduped blobs; mismatched M02 excluded.
             self.assertEqual((res1["3ds"].width, res1["3ds"].height), (48, 48))
             self.assertEqual((res1["3ds"].entry_count, res1["3ds"].blob_count), (4, 2))
@@ -244,6 +298,14 @@ class TestEndToEndOfflineBuild(unittest.TestCase):
             # DS merges nds + dsi; arcade builds fbneo.
             self.assertEqual((res1["ds"].entry_count, res1["ds"].blob_count), (2, 2))
             self.assertEqual((res1["arcade"].entry_count, res1["arcade"].blob_count), (1, 1))
+
+            # NES merges nes + fds; secondary fds pack holds fds.
+            self.assertEqual((res1["nes"].entry_count, res1["nes"].blob_count), (2, 2))
+            self.assertEqual((res1["fds"].entry_count, res1["fds"].blob_count), (1, 1))
+            nes_bytes = (out1 / "packs" / "nes.kgi1").read_bytes()
+            self.assertIsNotNone(build_kgi1.lookup_kgi1(nes_bytes, "11223344"))
+            self.assertIsNotNone(build_kgi1.lookup_kgi1(nes_bytes, "55667788"))
+            self.assertIsNotNone(build_kgi1.lookup_kgi1((out1 / "packs" / "fds.kgi1").read_bytes(), "55667788"))
 
             # Hub packs all 4 cross-platform spotlight keys at 48x48.
             self.assertEqual((res1["hub"].width, res1["hub"].height), (48, 48))
@@ -263,6 +325,63 @@ class TestEndToEndOfflineBuild(unittest.TestCase):
                     (out2 / "packs" / f"{plat}.kgi1").read_bytes(),
                 )
             self.assertEqual(res1["3ds"].sha256, res2["3ds"].sha256)
+
+    def test_hub_kgi1_packs_from_kgb_hub_v1_wire_format(self):
+        def g_row(idx: int, plat: str, key: str, name: str) -> str:
+            h = f"{common.key_hash_u64(key):016x}"
+            return f"G\t{idx}\t{plat}\t{key}\t{name}\t1995\tHarbor Soft\taction\t\t\t\t4\t100\t{h}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._build_synthetic_workspace(root)
+            hub_v1 = "\n".join(
+                (
+                    "kgb-hub\t1",
+                    "S\tessentials\tspotlight\tEssentials\tTop picks\t\t0\t5",
+                    g_row(0, "3ds", "00040000FFF00100", "Starlight Quest"),
+                    g_row(1, "gba", "010035a8", "Cobalt & Drift: Zero?"),
+                    g_row(2, "nds", "a1b2c3d4", "Skyward Loom"),
+                    g_row(3, "fbneo", "astrop", "Astro Pulse"),
+                    g_row(4, "fds", "55667788", "Amber Disk Saga"),
+                    "R\tessentials\t1\t0\tStandout adventure.",
+                    "R\tessentials\t2\t4\tClassic disk quest.",
+                )
+            ) + "\n"
+            hub_gz = root / "discovery.hub.tsv.gz"
+            hub_gz.write_bytes(gzip.compress(hub_v1.encode("utf-8"), compresslevel=9, mtime=0))
+
+            out = root / "out_v1"
+            res = build_all.build_all_packs(
+                out_dir=out,
+                games_tsv=root / "3ds-games-info" / "games.tsv",
+                dsdb_dir=root / "3dsdb",
+                retro_tables_dir=root / "retro-games-info" / "tables",
+                systems_tsv=root / "retro-games-info" / "systems.tsv",
+                libretro_dir=root / "libretro-thumbnails",
+                hub_tsv=hub_gz,
+                platforms=["3ds", "gba", "ds", "arcade", "fds", "hub"],
+                updated_at=1700000000,
+            )
+            self.assertEqual(res["hub"].entry_count, 5)
+            hub_bytes = (out / "packs" / "hub.kgi1").read_bytes()
+            for hub_key in ("3DS:00040000FFF00100", "GBA:010035A8", "DS:A1B2C3D4", "ARCADE:ASTROP", "FDS:55667788"):
+                self.assertIsNotNone(build_kgi1.lookup_kgi1(hub_bytes, hub_key), msg=f"missing {hub_key}")
+
+            # Malformed kgb-hub v1 manifests must be rejected.
+            bad_cases = (
+                ("bad version", "kgb-hub\t2\n"),
+                ("bad S cols", "kgb-hub\t1\nS\tslug\tonly_three\n"),
+                ("bad G cols", "kgb-hub\t1\nG\t0\t3ds\t00040000FFF00100\n"),
+                ("bad G idx", "kgb-hub\t1\n" + g_row(1, "3ds", "00040000FFF00100", "X") + "\n"),
+                ("bad icon_hash", "kgb-hub\t1\nG\t0\t3ds\t00040000FFF00100\tX\t\t\t\t\t\t\t0\t0\t0000000000000000\n"),
+                ("dangling R ref", "kgb-hub\t1\nS\ts1\tk\tt\ts\t\t0\t1\nR\ts1\t1\t0\tb\n"),
+                ("unknown record", "kgb-hub\t1\nX\t1\t2\n"),
+            )
+            for label, payload in bad_cases:
+                bad_p = root / "bad_hub.tsv"
+                bad_p.write_text(payload, encoding="utf-8")
+                with self.subTest(case=label), self.assertRaises(ValueError):
+                    build_all.parse_hub_manifest_rows(bad_p)
 
 
 if __name__ == "__main__":
