@@ -1,0 +1,454 @@
+name: Update store thumbnails
+
+on:
+  schedule:
+    - cron: '17 4 1 * *'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Sign and publish updated thumbnail packs to main
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-store-thumbs
+  cancel-in-progress: false
+
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.build.outputs.changed }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Log tool versions
+        run: |
+          python3 --version
+          git --version
+          openssl version
+      - name: Verify signing public key when publishing
+        env:
+          DO_PUBLISH: ${{ inputs.publish == true || github.event_name == 'schedule' }}
+          GIT_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$DO_PUBLISH" = "true" ] && [ "$GIT_REF" = "refs/heads/main" ]; then
+            if [ -L thumbs.pub ] || [ ! -f thumbs.pub ]; then
+              echo "::error::thumbs.pub is missing; commit the Ed25519 public key before publishing."
+              exit 1
+            fi
+            openssl pkey -pubin -in thumbs.pub -noout
+          fi
+      - name: Install pinned Pillow in venv
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet pillow==11.2.1
+      - name: Fetch verified upstream sources and build KGI1 packs
+        id: build
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/sources"
+          rm -rf "$work" out
+          mkdir -p "$work" out
+
+          python3 -I -B scripts/fetch_sources.py --out-dir "$work" --platforms all
+
+          now_ts=$(date -u +%s)
+          prev_args=()
+          if [ ! -L thumbs.index.tsv ] && [ -f thumbs.index.tsv ]; then
+            max_prev=$(awk -F '\t' 'NR > 1 && $9 > m { m = $9 } END { print m + 0 }' thumbs.index.tsv)
+            if [ "$now_ts" -le "$max_prev" ]; then
+              now_ts=$((max_prev + 1))
+            fi
+            prev_args=(--prev-index thumbs.index.tsv)
+          fi
+
+          SOURCE_DATE_EPOCH="$now_ts" "$RUNNER_TEMP/venv/bin/python" -B scripts/build_all.py \
+            --sources-dir "$work" \
+            --out-dir out \
+            --platforms all \
+            --report-json "$RUNNER_TEMP/build-report.json" \
+            "${prev_args[@]}"
+
+          python3 -I -B scripts/build_thumbs_index.py --verify out/thumbs.index.tsv --root-dir out
+          cat out/thumbs.index.tsv
+
+          changed=true
+          if [ ! -L thumbs.index.tsv ] && [ -f thumbs.index.tsv ] && [ ! -L thumbs.index.tsv.sig ] && [ -f thumbs.index.tsv.sig ]; then
+            awk -F '\t' 'BEGIN { OFS="\t" } { if (NR > 1) $9 = "0"; print }' thumbs.index.tsv > "$RUNNER_TEMP/prev.nostamp"
+            awk -F '\t' 'BEGIN { OFS="\t" } { if (NR > 1) $9 = "0"; print }' out/thumbs.index.tsv > "$RUNNER_TEMP/new.nostamp"
+            if cmp -s "$RUNNER_TEMP/prev.nostamp" "$RUNNER_TEMP/new.nostamp" && \
+              cmp -s thumbs.index.tsv out/thumbs.index.tsv && \
+              [ ! -L thumbs.pub ] && [ -f thumbs.pub ] && \
+              openssl pkeyutl -verify -pubin -inkey thumbs.pub -rawin -in thumbs.index.tsv -sigfile thumbs.index.tsv.sig >/dev/null 2>&1; then
+              changed=false
+            fi
+          fi
+          printf 'changed=%s\n' "$changed" >> "$GITHUB_OUTPUT"
+          echo "thumbs.index.tsv changed=$changed"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: store-thumbs-bundle
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            out/packs
+            out/thumbs.index.tsv
+
+  sign:
+    needs: build
+    if: (inputs.publish == true || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+    steps:
+      # Sparse-checkout ONLY the public key; zero build code runs here.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: /thumbs.pub
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: store-thumbs-bundle
+          path: out
+      - name: Validate every KGI1 pack, sign thumbs.index.tsv, and verify
+        env:
+          SIGNING_KEY: ${{ secrets.THUMBS_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -L thumbs.pub ] || [ ! -f thumbs.pub ]; then
+            echo "::error::thumbs.pub is missing; commit the Ed25519 public key before publishing."
+            exit 1
+          fi
+          openssl pkey -pubin -in thumbs.pub -noout
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::The THUMBS_SIGNING_KEY secret is missing; refusing unsigned publish."
+            exit 1
+          fi
+          if [ -L out/thumbs.index.tsv ] || [ ! -f out/thumbs.index.tsv ]; then
+            echo "::error::out/thumbs.index.tsv is missing or not a regular file."
+            exit 1
+          fi
+          python3 -I -B - <<'PY_SIGN_VALIDATE'
+          import hashlib
+          import os
+          import re
+          import stat
+          import struct
+          import zlib
+          from pathlib import Path
+
+          out_dir = Path("out")
+          if not stat.S_ISDIR(out_dir.lstat().st_mode):
+              raise SystemExit("out is not a regular directory")
+
+          actual_files: set[str] = set()
+          actual_dirs: set[str] = set()
+          for dirpath, dirnames, filenames in os.walk(out_dir, followlinks=False):
+              cur = Path(dirpath)
+              for name in dirnames:
+                  p = cur / name
+                  if not stat.S_ISDIR(p.lstat().st_mode):
+                      raise SystemExit(f"non-directory or symlink under out/: {p}")
+                  actual_dirs.add(p.relative_to(out_dir).as_posix())
+              for name in filenames:
+                  p = cur / name
+                  if not stat.S_ISREG(p.lstat().st_mode):
+                      raise SystemExit(f"non-regular or symlink under out/: {p}")
+                  actual_files.add(p.relative_to(out_dir).as_posix())
+
+          idx_path = out_dir / "thumbs.index.tsv"
+          raw_idx = idx_path.read_bytes()
+          if len(raw_idx) < 1 or len(raw_idx) > 65_536:
+              raise SystemExit(f"thumbs.index.tsv size {len(raw_idx)} out of bounds")
+          try:
+              text = raw_idx.decode("utf-8")
+          except UnicodeDecodeError as err:
+              raise SystemExit(f"thumbs.index.tsv invalid UTF-8: {err}") from None
+          if "\r" in text or "\x00" in text or not text.endswith("\n"):
+              raise SystemExit("thumbs.index.tsv must be LF-only without NUL")
+
+          lines = text.split("\n")[:-1]
+          header = "platform\tcodec\twidth\theight\tentries\tblobs\tbytes\tsha256\tupdated_at\tpath"
+          if not lines or lines[0] != header:
+              raise SystemExit(f"thumbs.index.tsv header mismatch: {lines[:1]!r}")
+
+          slug_re = re.compile(r"^[a-z0-9][a-z0-9_-]{0,23}$")
+          uint_re = re.compile(r"^(?:0|[1-9][0-9]*)$")
+          hex64_re = re.compile(r"^[0-9a-f]{64}$")
+          codecs = {"png": 0, "pal8_rgb565_zlib": 1, "pal8a1_rgb565_zlib": 2}
+          u64_max = 0xFFFF_FFFF_FFFF_FFFF
+          max_file = 32 * 1024 * 1024
+          png_sig = b"\x89PNG\r\n\x1a\n"
+
+          def parse_u(val: str, lo: int, hi: int, label: str) -> int:
+              if not uint_re.match(val):
+                  raise SystemExit(f"{label}: non-canonical int {val!r}")
+              n = int(val)
+              if n < lo or n > hi:
+                  raise SystemExit(f"{label}: {n} out of {lo}..={hi}")
+              return n
+
+          def verify_zlib(blob: bytes, max_raw: int, ctx: str) -> bytes:
+              if len(blob) < 6 or len(blob) > 8_192:
+                  raise SystemExit(f"{ctx}: invalid zlib blob length {len(blob)}")
+              cmf, flg = blob[0], blob[1]
+              if (cmf & 0x0F) != 8 or (cmf >> 4) > 7 or ((cmf << 8) + flg) % 31 != 0 or (flg & 0x20):
+                  raise SystemExit(f"{ctx}: invalid zlib header")
+              dec = zlib.decompressobj(wbits=zlib.MAX_WBITS)
+              try:
+                  raw = dec.decompress(blob, max_raw + 1) + dec.flush()
+              except zlib.error as err:
+                  raise SystemExit(f"{ctx}: corrupt zlib: {err}") from None
+              if len(raw) > max_raw or dec.unconsumed_tail or not dec.eof or dec.unused_data:
+                  raise SystemExit(f"{ctx}: bad zlib framing or size")
+              if blob[-4:] != struct.pack(">I", zlib.adler32(raw) & 0xFFFF_FFFF):
+                  raise SystemExit(f"{ctx}: Adler-32 mismatch")
+              return raw
+
+          def verify_kgi1(path: Path, exp_codec: int, exp_w: int, exp_h: int, exp_ent: int, exp_blobs: int, exp_bytes: int, exp_sha: str) -> None:
+              data = path.read_bytes()
+              if len(data) != exp_bytes or len(data) < 24 or len(data) > max_file:
+                  raise SystemExit(f"{path}: byte length {len(data)} != {exp_bytes}")
+              if hashlib.sha256(data).hexdigest() != exp_sha:
+                  raise SystemExit(f"{path}: sha256 mismatch")
+              magic, ver, w, h, codec, ent, blobs, data_off, crc = struct.unpack_from("<4sBBBBIIII", data, 0)
+              if magic != b"KGI1" or ver != 1:
+                  raise SystemExit(f"{path}: bad magic/version")
+              if (w, h, codec, ent, blobs) != (exp_w, exp_h, exp_codec, exp_ent, exp_blobs):
+                  raise SystemExit(f"{path}: header metadata disagrees with thumbs.index.tsv")
+              if data_off != 24 + ent * 16 or data_off > len(data):
+                  raise SystemExit(f"{path}: invalid data_off {data_off}")
+              if crc != (zlib.crc32(data[0:20]) & 0xFFFF_FFFF):
+                  raise SystemExit(f"{path}: header CRC32 mismatch")
+              prev_kh = -1
+              spans: set[tuple[int, int]] = set()
+              for i in range(ent):
+                  kh, off, blen = struct.unpack_from("<QII", data, 24 + i * 16)
+                  if i > 0 and kh <= prev_kh:
+                      raise SystemExit(f"{path}: unsorted/duplicate key_hash at {i}")
+                  prev_kh = kh
+                  if off < data_off or blen == 0 or blen > 8_192 or off + blen > len(data):
+                      raise SystemExit(f"{path}: out-of-bounds blob at entry {i}")
+                  spans.add((off, blen))
+              if len(spans) != blobs:
+                  raise SystemExit(f"{path}: unique span count {len(spans)} != {blobs}")
+              cursor = data_off
+              max_raw = 1 + 512 + w * h
+              for off, blen in sorted(spans):
+                  if off != cursor:
+                      raise SystemExit(f"{path}: non-contiguous blob at {off} != {cursor}")
+                  blob = data[off : off + blen]
+                  if codec == 0:
+                      if not blob.startswith(png_sig) or len(blob) < 33:
+                          raise SystemExit(f"{path}: invalid PNG blob")
+                      pw, ph = struct.unpack_from(">II", blob, 16)
+                      if (pw, ph) != (w, h):
+                          raise SystemExit(f"{path}: PNG dims {pw}x{ph} != {w}x{h}")
+                  else:
+                      raw = verify_zlib(blob, max_raw, f"{path}@{off}")
+                      pal_len = raw[0] + 1
+                      if len(raw) != 1 + 2 * pal_len + w * h:
+                          raise SystemExit(f"{path}@{off}: bad palette/index length")
+                      pal = struct.unpack_from(f"<{pal_len}H", raw, 1)
+                      for val in pal:
+                          r5, g6, b5 = (val >> 11) & 31, (val >> 5) & 63, val & 31
+                          r8, g8, b8 = (r5 << 3) | (r5 >> 2), (g6 << 2) | (g6 >> 4), (b5 << 3) | (b5 >> 2)
+                          if (((r8 * 31 + 127) // 255) << 11) | (((g8 * 63 + 127) // 255) << 5) | ((b8 * 31 + 127) // 255) != val:
+                              raise SystemExit(f"{path}@{off}: RGB565 round-trip failed")
+                      if any(idx >= pal_len for idx in raw[1 + 2 * pal_len :]):
+                          raise SystemExit(f"{path}@{off}: palette index out of range")
+                  cursor += blen
+              if cursor != len(data):
+                  raise SystemExit(f"{path}: trailing bytes after last blob")
+
+          expected_files: set[str] = {"thumbs.index.tsv"}
+          expected_dirs: set[str] = {"packs"}
+          prev_plat = ""
+          count = 0
+          for lineno, line in enumerate(lines[1:], start=2):
+              cols = line.split("\t")
+              if len(cols) != 10:
+                  raise SystemExit(f"thumbs.index.tsv:{lineno}: expected 10 cols")
+              plat, codec_s, w_s, h_s, ent_s, blob_s, bytes_s, sha, upd_s, rel = cols
+              if not slug_re.match(plat) or (prev_plat and plat <= prev_plat):
+                  raise SystemExit(f"thumbs.index.tsv:{lineno}: invalid or unsorted platform {plat!r}")
+              prev_plat = plat
+              if codec_s not in codecs:
+                  raise SystemExit(f"thumbs.index.tsv:{lineno}: unsupported codec {codec_s!r}")
+              w = parse_u(w_s, 32, 48, f"line {lineno} width")
+              h = parse_u(h_s, 32, 48, f"line {lineno} height")
+              if w not in (32, 48) or h not in (32, 48):
+                  raise SystemExit(f"thumbs.index.tsv:{lineno}: unsupported dims {w}x{h}")
+              ent = parse_u(ent_s, 0, 65_536, f"line {lineno} entries")
+              blobs = parse_u(blob_s, 0, ent, f"line {lineno} blobs")
+              if (ent == 0) != (blobs == 0):
+                  raise SystemExit(f"thumbs.index.tsv:{lineno}: entries/blobs mismatch")
+              fbytes = parse_u(bytes_s, 24 + ent * 16, max_file, f"line {lineno} bytes")
+              if not hex64_re.match(sha):
+                  raise SystemExit(f"thumbs.index.tsv:{lineno}: bad sha256")
+              parse_u(upd_s, 1, u64_max, f"line {lineno} updated_at")
+              if rel != f"packs/{plat}.kgi1":
+                  raise SystemExit(f"thumbs.index.tsv:{lineno}: invalid path {rel!r}")
+              pack_path = out_dir / rel
+              if not pack_path.exists() or not stat.S_ISREG(pack_path.lstat().st_mode):
+                  raise SystemExit(f"missing or non-regular {pack_path}")
+              verify_kgi1(pack_path, codecs[codec_s], w, h, ent, blobs, fbytes, sha)
+              expected_files.add(rel)
+              count += 1
+
+          if count == 0:
+              raise SystemExit("thumbs.index.tsv has zero packs")
+          if actual_files != expected_files or actual_dirs != expected_dirs:
+              raise SystemExit(f"out/ tree mismatch: files={sorted(actual_files ^ expected_files)!r} dirs={sorted(actual_dirs ^ expected_dirs)!r}")
+          print(f"Validated all {count} KGI1 packs and thumbs.index.tsv in pure Python")
+          PY_SIGN_VALIDATE
+          rm -f out/thumbs.index.tsv.sig
+          key="$RUNNER_TEMP/signing.pem"
+          sig_part="$RUNNER_TEMP/thumbs.index.tsv.sig.part"
+          trap 'rm -f "$key" "$sig_part"' EXIT
+          (umask 077 && printf '%s\n' "$SIGNING_KEY" > "$key")
+          openssl pkeyutl -sign -inkey "$key" -rawin -in out/thumbs.index.tsv -out "$sig_part"
+          rm -f "$key"
+          test "$(wc -c < "$sig_part")" -eq 64
+          openssl pkeyutl -verify -pubin -inkey thumbs.pub -rawin -in out/thumbs.index.tsv -sigfile "$sig_part"
+          mv "$sig_part" out/thumbs.index.tsv.sig
+          test "$(wc -c < out/thumbs.index.tsv.sig)" -eq 64
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: store-thumbs-signature
+          if-no-files-found: error
+          retention-days: 7
+          path: out/thumbs.index.tsv.sig
+
+  publish:
+    needs: [build, sign]
+    if: (inputs.publish == true || github.event_name == 'schedule') && github.ref == 'refs/heads/main' && needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: store-thumbs-bundle
+          path: out
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: store-thumbs-signature
+          path: out
+      - name: Verify signed bundle and install packs
+        run: |
+          set -euo pipefail
+          if [ -L thumbs.pub ] || [ ! -f thumbs.pub ]; then
+            echo "::error::thumbs.pub is missing; refusing unsigned publish."
+            exit 1
+          fi
+          if [ -L out/thumbs.index.tsv ] || [ ! -f out/thumbs.index.tsv ] || [ -L out/thumbs.index.tsv.sig ] || [ ! -f out/thumbs.index.tsv.sig ]; then
+            echo "::error::Missing or non-regular thumbs.index.tsv or signature."
+            exit 1
+          fi
+          test "$(wc -c < out/thumbs.index.tsv.sig)" -eq 64
+          openssl pkeyutl -verify -pubin -inkey thumbs.pub -rawin -in out/thumbs.index.tsv -sigfile out/thumbs.index.tsv.sig
+          python3 -I -B - <<'PY_VERIFY_BUNDLE'
+          import hashlib
+          import os
+          import stat
+          from pathlib import Path
+
+          out_dir = Path("out")
+          if not stat.S_ISDIR(out_dir.lstat().st_mode):
+              raise SystemExit("out is not a regular directory")
+          actual_files: set[str] = set()
+          actual_dirs: set[str] = set()
+          for dirpath, dirnames, filenames in os.walk(out_dir, followlinks=False):
+              cur = Path(dirpath)
+              for name in dirnames:
+                  p = cur / name
+                  if not stat.S_ISDIR(p.lstat().st_mode):
+                      raise SystemExit(f"non-directory or symlink under out/: {p}")
+                  actual_dirs.add(p.relative_to(out_dir).as_posix())
+              for name in filenames:
+                  p = cur / name
+                  if not stat.S_ISREG(p.lstat().st_mode):
+                      raise SystemExit(f"non-regular or symlink under out/: {p}")
+                  actual_files.add(p.relative_to(out_dir).as_posix())
+
+          idx_path = out_dir / "thumbs.index.tsv"
+          sig_path = out_dir / "thumbs.index.tsv.sig"
+          if idx_path.lstat().st_size > 65_536 or sig_path.lstat().st_size != 64:
+              raise SystemExit("invalid thumbs.index.tsv or signature size")
+          lines = idx_path.read_text(encoding="utf-8").splitlines()
+          if not lines or lines[0] != "platform\tcodec\twidth\theight\tentries\tblobs\tbytes\tsha256\tupdated_at\tpath":
+              raise SystemExit("invalid thumbs.index.tsv header")
+
+          expected_files: set[str] = {"thumbs.index.tsv", "thumbs.index.tsv.sig"}
+          for lineno, line in enumerate(lines[1:], start=2):
+              cols = line.split("\t")
+              if len(cols) != 10:
+                  raise SystemExit(f"thumbs.index.tsv:{lineno}: expected 10 cols")
+              plat, _codec, _w, _h, _ent, _blobs, bytes_s, sha, _upd, rel = cols
+              if rel != f"packs/{plat}.kgi1":
+                  raise SystemExit(f"thumbs.index.tsv:{lineno}: invalid path {rel!r}")
+              pack = out_dir / rel
+              if not pack.exists() or not stat.S_ISREG(pack.lstat().st_mode):
+                  raise SystemExit(f"missing or non-regular {pack}")
+              data = pack.read_bytes()
+              if len(data) != int(bytes_s) or hashlib.sha256(data).hexdigest() != sha:
+                  raise SystemExit(f"{pack}: size or sha256 mismatch")
+              expected_files.add(rel)
+
+          if actual_files != expected_files or actual_dirs != {"packs"}:
+              raise SystemExit(f"out/ bundle mismatch: extra_f={sorted(actual_files - expected_files)!r} missing_f={sorted(expected_files - actual_files)!r}")
+          print(f"Verified signed bundle ({len(expected_files)} files, zero extras)")
+          PY_VERIFY_BUNDLE
+          rm -rf packs
+          cp -R out/packs packs
+          cp out/thumbs.index.tsv thumbs.index.tsv
+          cp out/thumbs.index.tsv.sig thumbs.index.tsv.sig
+          rm -rf out
+          openssl pkeyutl -verify -pubin -inkey thumbs.pub -rawin -in thumbs.index.tsv -sigfile thumbs.index.tsv.sig
+          python3 -I -B scripts/build_thumbs_index.py --verify thumbs.index.tsv --root-dir .
+      - name: Stage artifacts and run offline pure-Python tests
+        run: |
+          set -euo pipefail
+          git add -A -- packs thumbs.index.tsv thumbs.index.tsv.sig
+          python3 -I -B -m unittest discover -s tests
+      - name: Commit and push when artifacts changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if git diff --cached --quiet -- packs thumbs.index.tsv thumbs.index.tsv.sig; then
+            echo "Thumbnail packs are unchanged."
+            exit 0
+          fi
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -q -m 'chore(data): update signed KGI1 thumbnail packs'
+          auth_b64=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')
+          GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth_b64" \
+            git -c protocol.allow=never -c protocol.https.allow=always \
+            push origin HEAD:refs/heads/main
