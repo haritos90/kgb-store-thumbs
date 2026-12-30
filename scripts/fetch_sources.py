@@ -2,6 +2,7 @@
 """Hardened upstream fetcher for 3DS, Hub, and 25 Retro thumbnail sources."""
 
 import argparse
+import gzip
 import importlib.util
 import os
 import re
@@ -39,6 +40,7 @@ TABLE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 
 URL_3DS_GAMES_INFO = "https://github.com/haritos90/3ds-games-info.git"
 URL_RETRO_GAMES_INFO = "https://github.com/haritos90/retro-games-info.git"
+URL_STORE_EXTRAS = "https://github.com/haritos90/kgb-store-extras.git"
 URL_3DSDB = "https://github.com/ghost-land/3dsdb.git"
 URL_LIBRETRO_THUMBS = "https://github.com/libretro-thumbnails/{repo}.git"
 
@@ -210,6 +212,67 @@ def dsdb_sparse_patterns() -> list[str]:
     return patterns
 
 
+def verify_store_extras_hub(index_path: Path, hub_gz_path: Path) -> str:
+    """Verify `discovery.hub.tsv.gz` packed and raw hashes against signed `store.index.v2.tsv`."""
+    _assert_regular(index_path)
+    _assert_regular(hub_gz_path)
+    _, rows = common.read_tsv_dicts(index_path)
+    hub_row = next((r for r in rows if r.get("kind") == "hub" and r.get("key") == "all"), None)
+    if hub_row is None:
+        raise ValueError(f"{index_path}: missing hub/all entry")
+    expected_raw_sha = hub_row.get("sha256", "").strip().lower()
+    expected_raw_bytes = int(hub_row.get("raw_bytes", "0"))
+    expected_packed_bytes = int(hub_row.get("packed_bytes", "0"))
+    extra = dict(part.split("=", 1) for part in hub_row.get("extra", "").split(";") if "=" in part)
+    expected_packed_sha = extra.get("packed_sha256", "").strip().lower()
+    if not common.SHA256_HEX_RE.match(expected_raw_sha) or not common.SHA256_HEX_RE.match(expected_packed_sha):
+        raise ValueError(f"{index_path}: invalid hub SHA-256 fields")
+    packed = common.safe_read_regular_file(hub_gz_path, max_bytes=common.MAX_FILE_BYTES)
+    if len(packed) != expected_packed_bytes:
+        raise ValueError(f"{hub_gz_path}: packed size {len(packed)} != {expected_packed_bytes}")
+    actual_packed_sha = common.sha256_bytes(packed)
+    if actual_packed_sha != expected_packed_sha:
+        raise ValueError(f"{hub_gz_path}: packed SHA-256 mismatch")
+    raw = gzip.decompress(packed)
+    if len(raw) != expected_raw_bytes:
+        raise ValueError(f"{hub_gz_path}: raw size {len(raw)} != {expected_raw_bytes}")
+    if common.sha256_bytes(raw) != expected_raw_sha:
+        raise ValueError(f"{hub_gz_path}: raw SHA-256 mismatch")
+    return expected_raw_sha
+
+
+def fetch_store_extras_hub(dest: Path, out_hub_path: Path) -> str:
+    """Sparse-clone and verify `discovery.hub.tsv.gz` from `haritos90/kgb-store-extras`."""
+    if dest.exists():
+        shutil.rmtree(dest)
+    _run_cmd(
+        build_safe_git_cmd(
+            "clone",
+            "--quiet",
+            "--depth",
+            "1",
+            "--filter=blob:none",
+            "--no-checkout",
+            "--single-branch",
+            URL_STORE_EXTRAS,
+            str(dest),
+        )
+    )
+    sparse_paths = ["/store.pub", "/store.index.v2.tsv", "/store.index.v2.tsv.sig", "/discovery.hub.tsv.gz"]
+    _run_cmd(["git", "-C", str(dest), "sparse-checkout", "set", "--no-cone", *sparse_paths])
+    _run_cmd(build_safe_git_cmd("-C", str(dest), "checkout", "--quiet", "HEAD"))
+    _verify_openssl_ed25519(
+        dest / "store.pub",
+        common.PINNED_STORE_EXTRAS_PUB_SHA256,
+        dest / "store.index.v2.tsv",
+        dest / "store.index.v2.tsv.sig",
+    )
+    hub_sha = verify_store_extras_hub(dest / "store.index.v2.tsv", dest / "discovery.hub.tsv.gz")
+    common.write_bytes_atomic(out_hub_path, common.safe_read_regular_file(dest / "discovery.hub.tsv.gz", max_bytes=common.MAX_FILE_BYTES))
+    _strip_git_dir(dest)
+    return hub_sha
+
+
 def fetch_3ds_games_info(dest: Path) -> None:
     """Clone and cryptographically verify `haritos90/3ds-games-info`."""
     if dest.exists():
@@ -344,7 +407,7 @@ def main(argv: list[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.platforms == "all":
-        platforms = ["3ds", *sorted(common.RETRO_PLATFORM_TABLES)]
+        platforms = ["3ds", *sorted(common.RETRO_PLATFORM_TABLES), "hub"]
     else:
         platforms = [p.strip().lower() for p in args.platforms.split(",") if p.strip()]
         for p in platforms:
@@ -376,6 +439,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"fetching: libretro-thumbnails/{repo}")
             fetch_libretro_repo(repo, libretro_root / repo)
         print(f"fetched: retro-games-info + {len(unique_repos)} libretro-thumbnails repos")
+
+    if "hub" in platforms:
+        hub_sha = fetch_store_extras_hub(out_dir / "kgb-store-extras", out_dir / "discovery.hub.tsv.gz")
+        print(f"fetched: kgb-store-extras discovery.hub.tsv.gz ({hub_sha[:12]})")
 
     return 0
 

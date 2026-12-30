@@ -166,6 +166,33 @@ class TestPathAndSymlinkHardening(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"fresh-payload")
             self.assertEqual(sentinel.read_bytes(), b"untouched")
 
+    def test_verify_store_extras_hub_enforces_packed_and_raw_hashes(self):
+        import gzip
+        import hashlib
+
+        fetch_sources = common.load_sibling(str(Path(__file__).resolve().parent.parent / "scripts" / "fetch_sources.py"), "fetch_sources")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = b"kgb-hub\t1\nG\tgba\tgba-1\tCobalt Drift\t0\t0\t0\t0\t\t\t\t\t0000000000000000\n"
+            packed = gzip.compress(raw, mtime=0)
+            hub_path = root / "discovery.hub.tsv.gz"
+            hub_path.write_bytes(packed)
+            raw_sha = hashlib.sha256(raw).hexdigest()
+            packed_sha = hashlib.sha256(packed).hexdigest()
+            idx = root / "store.index.v2.tsv"
+            idx.write_text(
+                "kind\tkey\tsha256\traw_bytes\tpacked_bytes\tcount\textra\n"
+                f"hub\tall\t{raw_sha}\t{len(raw)}\t{len(packed)}\t1\tpacked_sha256={packed_sha};path=discovery.hub.tsv.gz\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(fetch_sources.verify_store_extras_hub(idx, hub_path), raw_sha)
+
+            # Tampered packed payload fails closed.
+            bad_packed = gzip.compress(raw + b"#", mtime=0)
+            hub_path.write_bytes(bad_packed)
+            with self.assertRaises(ValueError):
+                fetch_sources.verify_store_extras_hub(idx, hub_path)
+
 
 if __name__ == "__main__":
     unittest.main()
