@@ -338,19 +338,39 @@ def compile_kgi1_from_sources(
     codec: int = common.CODEC_PAL8_RGB565_ZLIB,
     max_colors: int = common.DEFAULT_MAX_COLORS,
     use_pil: bool | None = None,
+    skip_corrupt: bool = False,
 ) -> Kgi1Info:
     """Encode keys to images, deduplicate blobs, write atomically, and verify."""
     encoded_by_src: dict[Path | bytes, bytes] = {}
+    failed_src: set[Path | bytes] = set()
     entries: dict[str, bytes] = {}
+    skipped = 0
     for raw_key in sorted(key_to_source):
         src = key_to_source[raw_key]
         cache_key = src if isinstance(src, (Path, bytes)) else None
+        if cache_key is not None and cache_key in failed_src:
+            skipped += 1
+            continue
         blob = encoded_by_src.get(cache_key) if cache_key is not None else None
         if blob is None:
-            blob = encode_image_to_blob(src, width, height, codec=codec, max_colors=max_colors, use_pil=use_pil)
+            try:
+                blob = encode_image_to_blob(src, width, height, codec=codec, max_colors=max_colors, use_pil=use_pil)
+            except (OSError, ValueError, SyntaxError, RuntimeError) as err:
+                if not skip_corrupt:
+                    raise
+                if cache_key is not None:
+                    failed_src.add(cache_key)
+                skipped += 1
+                label = src if isinstance(src, Path) else raw_key
+                print(f"warning: skipping unreadable image {label}: {err}", file=sys.stderr)
+                continue
             if cache_key is not None:
                 encoded_by_src[cache_key] = blob
         entries[raw_key] = blob
+    if key_to_source and not entries:
+        raise ValueError(f"all {len(key_to_source)} source images failed to decode for {out_path.name}")
+    if skipped:
+        print(f"note: skipped {skipped} unreadable image entries while building {out_path.name}", file=sys.stderr)
     packed = build_kgi1_bytes(entries, width=width, height=height, codec=codec)
     info = verify_kgi1_bytes(packed, context=str(out_path))
     common.write_bytes_atomic(out_path, packed)

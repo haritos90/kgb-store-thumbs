@@ -71,7 +71,14 @@ def build_all_packs(
         resolved_3ds = resolve_3ds_icon_sources(games_tsv, dsdb_dir, tree_list=dsdb_tree)
         if "3ds" in selected and resolved_3ds:
             results["3ds"] = build_kgi1.compile_kgi1_from_sources(
-                resolved_3ds, packs_dir / "3ds.kgi1", width=48, height=48, codec=codec, max_colors=max_colors, use_pil=use_pil
+                resolved_3ds,
+                packs_dir / "3ds.kgi1",
+                width=48,
+                height=48,
+                codec=codec,
+                max_colors=max_colors,
+                use_pil=use_pil,
+                skip_corrupt=True,
             )
 
     retro_wanted = [p for p in selected if p not in ("3ds", "hub")]
@@ -94,7 +101,14 @@ def build_all_packs(
             resolved_retro[plat] = mapping
             if plat in selected and mapping:
                 results[plat] = build_kgi1.compile_kgi1_from_sources(
-                    mapping, packs_dir / f"{plat}.kgi1", width=32, height=32, codec=codec, max_colors=max_colors, use_pil=use_pil
+                    mapping,
+                    packs_dir / f"{plat}.kgi1",
+                    width=32,
+                    height=32,
+                    codec=codec,
+                    max_colors=max_colors,
+                    use_pil=use_pil,
+                    skip_corrupt=True,
                 )
 
     if "hub" in selected and hub_tsv is not None and hub_tsv.is_file():
@@ -103,7 +117,14 @@ def build_all_packs(
         )
         if hub_map:
             results["hub"] = build_kgi1.compile_kgi1_from_sources(
-                hub_map, packs_dir / "hub.kgi1", width=48, height=48, codec=codec, max_colors=max_colors, use_pil=use_pil
+                hub_map,
+                packs_dir / "hub.kgi1",
+                width=48,
+                height=48,
+                codec=codec,
+                max_colors=max_colors,
+                use_pil=use_pil,
+                skip_corrupt=True,
             )
 
     if not results:

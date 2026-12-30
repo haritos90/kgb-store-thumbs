@@ -264,6 +264,30 @@ class TestKgi1FormatAndPipeline(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "framing|trailing"):
             png_codec.verify_png_bytes(trailing_png, 4, 4)
 
+    def test_compile_kgi1_skip_corrupt_skips_bad_upstream_png(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good_path = root / "good.png"
+            bad_path = root / "corrupt.png"
+            good_path.write_bytes(synth.make_gradient_png(48, 48, seed=7))
+            bad_path.write_bytes(b"not a valid png file")
+            out_path = root / "out.kgi1"
+
+            with self.assertRaises((OSError, ValueError)):
+                build_kgi1.compile_kgi1_from_sources({"GOOD": good_path, "BAD": bad_path}, out_path, width=48, height=48)
+
+            info = build_kgi1.compile_kgi1_from_sources(
+                {"GOOD": good_path, "BAD1": bad_path, "BAD2": bad_path},
+                out_path,
+                width=48,
+                height=48,
+                skip_corrupt=True,
+            )
+            self.assertEqual(info.entry_count, 1)
+            self.assertEqual(info.blob_count, 1)
+            with self.assertRaisesRegex(ValueError, "all .* failed to decode"):
+                build_kgi1.compile_kgi1_from_sources({"ONLYBAD": bad_path}, out_path, width=48, height=48, skip_corrupt=True)
+
 
 if __name__ == "__main__":
     unittest.main()

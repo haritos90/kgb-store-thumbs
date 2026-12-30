@@ -205,8 +205,11 @@ def prepare_thumbnail_rgba(
             im = Image.frombytes("RGBA", (source[0], source[1]), source[2])
         else:
             raw_bytes = source if isinstance(source, bytes) else common.safe_read_regular_file(source, max_bytes=common.MAX_FILE_BYTES)
-            with Image.open(io.BytesIO(raw_bytes)) as opened:
-                im = ImageOps.exif_transpose(opened).convert("RGBA")
+            try:
+                with Image.open(io.BytesIO(raw_bytes)) as opened:
+                    im = ImageOps.exif_transpose(opened).convert("RGBA")
+            except Image.DecompressionBombError as err:
+                raise ValueError(f"oversized source image: {err}") from None
         plan = compute_fit_plan(im.width, im.height, width, height, crop_threshold=crop_threshold)
         if plan[0] == "exact":
             fitted = im
