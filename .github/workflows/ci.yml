@@ -28,6 +28,7 @@ jobs:
       - name: Lint with ruff
         run: ruff check scripts tests
       - name: Run unit tests with Pillow
-        run: "$RUNNER_TEMP/venv/bin/python" -B -m unittest discover -s tests -v
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -B -m unittest discover -s tests -v
       - name: Run offline pure-Python suite
         run: bash tests/run.sh
